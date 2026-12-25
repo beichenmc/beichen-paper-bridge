@@ -1,0 +1,831 @@
+/// Embedded headless Paper JVM bridge: C shim bindings (`c_shim/jni_shim.c`),
+/// `AddonVtable` plumbing, and JNI callbacks routing Java -> BeichenMC host.
+///
+/// The C shim dlopens `libjvm.so`, creates or reuses a JVM, registers
+/// `NativeHost`'s 7 native methods (including FFM table bootstrap), and resolves the 8
+/// `PaperBridgeEntrypoint` statics. Every Java -> host native call runs on
+/// the BeichenMC tick thread with the active `HostHandle` in the thread-local
+/// host scope, translating packets/blocks/JSON through the active `ViaBridge`
+/// box when cross-protocol translation is enabled.
+namespace xb_paper_bridge
+
+// ---------------------------------------------------------------------------
+// C shim FFI (c_shim/jni_shim.c)
+// ---------------------------------------------------------------------------
+
+pub extern service JniShim {
+    fn pb_fill_vtable(out_vtable_ptr: u64, addon_ctx: u64) -> () = "pb_fill_vtable";
+    fn pb_emit_bytes(resp_cb: u64, resp_ctx: u64, data: [u8]) -> () = "pb_emit_bytes";
+    fn pb_host_call_raw(host_call_fn: u64, host_ctx: u64, op: u32, req: [u8]) -> i32 = "pb_host_call_raw";
+    fn pb_host_resp_len() -> u64 = "pb_host_resp_len";
+    fn pb_host_copy_resp(mut out: [u8]) -> u64 = "pb_host_copy_resp";
+    fn pb_host_scope_set(host_ctx: u64, host_call: u64) -> () = "pb_host_scope_set";
+    fn pb_host_scope_ctx() -> u64 = "pb_host_scope_ctx";
+    fn pb_host_scope_call() -> u64 = "pb_host_scope_call";
+    fn xb_jni_set_via_box(box_id: u64) -> () = "xb_jni_set_via_box";
+    fn xb_jni_get_via_box() -> u64 = "xb_jni_get_via_box";
+    fn xb_jni_set_native_resp(data: [u8]) -> () = "xb_jni_set_native_resp";
+    fn xb_jni_start_vm(libjvm_path: std.ffi.CStr, opts_nul_sep: [u8], n_opts: u32) -> u64 = "xb_jni_start_vm";
+    fn xb_jni_initialize(vm: u64, init_json: std.ffi.CStr, bridge_json: std.ffi.CStr, cache_dir: std.ffi.CStr, plugins_dir: std.ffi.CStr) -> i32 = "xb_jni_initialize";
+    fn xb_jni_on_tick(vm: u64, tick: i64) -> i32 = "xb_jni_on_tick";
+    fn xb_jni_on_event(vm: u64, kind: i32, payload: [u8]) -> i32 = "xb_jni_on_event";
+    fn xb_jni_on_command(vm: u64, req: [u8]) -> i32 = "xb_jni_on_command";
+    fn xb_jni_on_tab_complete(vm: u64, req: [u8]) -> i32 = "xb_jni_on_tab_complete";
+    fn xb_jni_result_len() -> u64 = "xb_jni_result_len";
+    fn xb_jni_copy_result(mut out: [u8]) -> u64 = "xb_jni_copy_result";
+    fn xb_jni_listened_events_mask(vm: u64) -> u64 = "xb_jni_listened_events_mask";
+    fn xb_jni_owns_command(vm: u64, label: std.ffi.CStr) -> u8 = "xb_jni_owns_command";
+    fn xb_jni_shutdown(vm: u64) -> i32 = "xb_jni_shutdown";
+    fn xb_jni_last_error(mut out: [u8]) -> u64 = "xb_jni_last_error";
+    // JDK 25 FFM hot-path bridge & slice-safe internal wrappers
+    fn xb_c_jni_onload(vm: u64, reserved: u64) -> i32 = "xb_c_jni_onload";
+    fn xb_c_ffm_get_table() -> u64 = "xb_c_ffm_get_table";
+    fn xb_c_ffm_get_block(world: std.ffi.Ptr<u8>, wlen: u32, x: i32, y: i32, z: i32, if_loaded: u32) -> i32 = "xb_c_ffm_get_block";
+    fn xb_c_ffm_set_block(world: std.ffi.Ptr<u8>, wlen: u32, x: i32, y: i32, z: i32, state_id: i32, flags: i32) -> i32 = "xb_c_ffm_set_block";
+    fn xb_c_ffm_send_packet(eid: i32, packet_id: i32, body: std.ffi.Ptr<u8>, body_len: u32) -> i32 = "xb_c_ffm_send_packet";
+    fn xb_c_ffm_broadcast_packet(world: std.ffi.Ptr<u8>, wlen: u32, packet_id: i32, body: std.ffi.Ptr<u8>, body_len: u32) -> i32 = "xb_c_ffm_broadcast_packet";
+    fn xb_c_ffm_call_json(req_len: u32) -> i32 = "xb_c_ffm_call_json";
+    fn xb_c_ffm_world_query(sub_op: u32, world: std.ffi.Ptr<u8>, wlen: u32, a: i32, b: i32, c: i32, extra: std.ffi.Ptr<u8>, extra_len: u32) -> i32 = "xb_c_ffm_world_query";
+    fn xb_c_ffm_entity_query(sub_op: u32, eid: i32, arg1: i32, extra: std.ffi.Ptr<u8>, extra_len: u32) -> i32 = "xb_c_ffm_entity_query";
+    fn xb_c_ffm_flush_ring(record_count: u32, total_bytes: u32) -> i32 = "xb_c_ffm_flush_ring";
+    fn xb_c_ffm_overflow_len() -> u64 = "xb_c_ffm_overflow_len";
+    fn xb_c_ffm_copy_overflow(dst: std.ffi.MutPtr<u8>, cap: u64) -> u64 = "xb_c_ffm_copy_overflow";
+    fn xb_c_ffm_bench_set_loopback(enabled: i32) -> i32 = "xb_c_ffm_bench_set_loopback";
+    fn xb_c_ffm_bench_stats(reset: u32) -> u64 = "xb_c_ffm_bench_stats";
+    fn xb_shim_ffm_is_initialized() -> u64 = "xb_shim_ffm_is_initialized";
+    fn xb_shim_ffm_table_u64(offset: u32) -> u64 = "xb_shim_ffm_table_u64";
+    fn xb_shim_ffm_table_u32(offset: u32) -> u32 = "xb_shim_ffm_table_u32";
+    fn xb_shim_ffm_write_req(data: [u8]) -> () = "xb_shim_ffm_write_req";
+    fn xb_shim_ffm_read_resp(mut out: [u8]) -> u64 = "xb_shim_ffm_read_resp";
+    fn xb_shim_ffm_write_ring(data: [u8]) -> () = "xb_shim_ffm_write_ring";
+    fn xb_shim_ffm_copy_overflow(mut out: [u8]) -> u64 = "xb_shim_ffm_copy_overflow";
+    fn xb_shim_ffm_get_block(world: [u8], x: i32, y: i32, z: i32, if_loaded: u32) -> i32 = "xb_shim_ffm_get_block";
+    fn xb_shim_ffm_set_block(world: [u8], x: i32, y: i32, z: i32, state_id: i32, flags: i32) -> i32 = "xb_shim_ffm_set_block";
+    fn xb_shim_ffm_send_packet(eid: i32, packet_id: i32, body: [u8]) -> i32 = "xb_shim_ffm_send_packet";
+    fn xb_shim_ffm_broadcast_packet(world: [u8], packet_id: i32, body: [u8]) -> i32 = "xb_shim_ffm_broadcast_packet";
+    fn xb_shim_ffm_world_query(sub_op: u32, world: [u8], a: i32, b: i32, c: i32, extra: [u8]) -> i32 = "xb_shim_ffm_world_query";
+    fn xb_shim_ffm_entity_query(sub_op: u32, eid: i32, arg1: i32, extra: [u8]) -> i32 = "xb_shim_ffm_entity_query";
+    fn xb_shim_ffm_install_capture_host(overflow_len: u32) -> () = "xb_shim_ffm_install_capture_host";
+    fn xb_shim_ffm_capture_last_op() -> u32 = "xb_shim_ffm_capture_last_op";
+    fn xb_shim_ffm_capture_last_req(mut out: [u8]) -> u64 = "xb_shim_ffm_capture_last_req";
+    fn xb_shim_ffm_capture_last_req_len() -> u64 = "xb_shim_ffm_capture_last_req_len";
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+priv fn read_ptr_bytes(ptr: std.ffi.Ptr<u8>, len: std.ffi.CSize) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = []
+    let n = len.to_u64()
+    if !ptr.is_null() && n > 0u64 {
+        for i in 0..n {
+            out.push(ptr.read_at(i))
+        }
+    }
+    out
+}
+
+priv fn fs_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn last_error_text() -> str needs { JniShim } {
+    let buf: Vec<u8> = Vec.with_capacity(512)
+    for _ in 0..512u64 {
+        buf.push(0u8)
+    }
+    let n = JniShim.xb_jni_last_error(mut buf.slice_mut(0, 512))
+    let cap = if n > 512u64 { 512u64 } else { n }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..cap {
+        out.push_byte(buf[i])
+    }
+    let text = out.into_str_lossy()
+    if text.is_empty() {
+        "unknown JNI error"
+    } else {
+        text
+    }
+}
+
+priv fn take_jni_result() -> Vec<u8> needs { JniShim } {
+    let n = JniShim.xb_jni_result_len()
+    if n == 0u64 {
+        let empty: Vec<u8> = []
+        return empty
+    }
+    let out = std.bytes.Bytes.zeroed(n)
+    let _copied = JniShim.xb_jni_copy_result(mut out.slice_mut(0, n))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn pack_send_packet(eid: i32, packet_id: i32, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(8u64 + body.len())
+    b.push_u32_le(eid.to_u32())
+    b.push_u32_le(packet_id.to_u32())
+    b.push_bytes(body)
+    b
+}
+
+priv fn pack_broadcast_packet(world: [u8], packet_id: i32, body: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(6u64 + world.len() + body.len())
+    b.push_u16_le(world.len().to_u16())
+    b.push_bytes(world)
+    b.push_u32_le(packet_id.to_u32())
+    b.push_bytes(body)
+    b
+}
+
+priv fn pack_block_pos(world: [u8], x: i32, y: i32, z: i32) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(14u64 + world.len())
+    b.push_u16_le(world.len().to_u16())
+    b.push_bytes(world)
+    b.push_u32_le(x.to_u32())
+    b.push_u32_le(y.to_u32())
+    b.push_u32_le(z.to_u32())
+    b
+}
+
+priv fn read_u32_le(data: [u8]) -> u32 {
+    let b0 = data[0].to_u32()
+    let b1 = data[1].to_u32()
+    let b2 = data[2].to_u32()
+    let b3 = data[3].to_u32()
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn jni_get_block_state(op: u32, world: [u8], x: i32, y: i32, z: i32) -> i32 needs { JniShim } {
+    let host_ctx = JniShim.pb_host_scope_ctx()
+    let host_call = JniShim.pb_host_scope_call()
+    if host_ctx == 0u64 || host_call == 0u64 {
+        return -1i32
+    }
+    let buf = pack_block_pos(world, x, y, z)
+    let resp = match host_call_raw(host_ctx, host_call, op, buf.view_of()) {
+        .Ok(v) => v,
+        .Err(_) => return -1i32,
+    }
+    if resp.len() < 4u64 {
+        return -1i32
+    }
+    let raw = read_u32_le(resp.view_of())
+    if raw == std.u32.MAX {
+        return -1i32
+    }
+    let via_box = JniShim.xb_jni_get_via_box()
+    if via_box != 0u64 {
+        let mapped = std.hot.try_with_box_mut<ViaBridge, Option<u32>>(via_box) { mut v =>
+            v.map_block_state_host_to_paper(raw)
+        }
+        match mapped {
+            .Some(.Some(m)) => { return m.to_i32() },
+            .Some(.None) => { return -1i32 },
+            .None => { return raw.to_i32() },
+        }
+    }
+    raw.to_i32()
+}
+
+// ---------------------------------------------------------------------------
+// AddonVtable / host bridge public API
+// ---------------------------------------------------------------------------
+
+pub fn fill_addon_vtable(out_vtable_ptr: u64, addon_ctx: u64) needs { JniShim } {
+    JniShim.pb_fill_vtable(out_vtable_ptr, addon_ctx)
+}
+
+pub fn emit_vtable_bytes(resp_cb: u64, resp_ctx: u64, bytes: [u8]) needs { JniShim } {
+    JniShim.pb_emit_bytes(resp_cb, resp_ctx, bytes)
+}
+
+pub fn host_scope_enter(host_ctx: u64, host_call: u64) -> (u64, u64) needs { JniShim } {
+    let prev_ctx = JniShim.pb_host_scope_ctx()
+    let prev_call = JniShim.pb_host_scope_call()
+    JniShim.pb_host_scope_set(host_ctx, host_call)
+    (prev_ctx, prev_call)
+}
+
+pub fn host_scope_leave(prev: (u64, u64)) needs { JniShim } {
+    JniShim.pb_host_scope_set(prev.0, prev.1)
+}
+
+pub fn host_call_raw(host_ctx: u64, host_call: u64, op: u32, req: [u8]) -> Result<Vec<u8>, i32> needs { JniShim } {
+    let rc = JniShim.pb_host_call_raw(host_call, host_ctx, op, req)
+    if rc != 0i32 {
+        return .Err(rc)
+    }
+    let n = JniShim.pb_host_resp_len()
+    if n == 0u64 {
+        let empty: Vec<u8> = []
+        return .Ok(empty)
+    }
+    let out = std.bytes.Bytes.zeroed(n)
+    let _copied = JniShim.pb_host_copy_resp(mut out.slice_mut(0, n))
+    .Ok(std.bytes.Bytes.into_vec(move out))
+}
+
+pub fn host_log(host_ctx: u64, host_call: u64, level: str, message: str) needs { JniShim } {
+    let ok = false
+    if host_ctx != 0u64 && host_call != 0u64 {
+        let b = std.bytes.Bytes.with_capacity(64u64 + level.len() + message.len())
+        b.push_str("{\"op\":\"log\",\"level\":")
+        json_push_str(mut b, level)
+        b.push_str(",\"message\":")
+        json_push_str(mut b, message)
+        b.push_str("}")
+        match host_call_raw(host_ctx, host_call, HOST_OP_JSON, b.view_of()) {
+            .Ok(_) => { ok = true },
+            .Err(_) => {},
+        }
+    }
+    if !ok {
+        let _ = dbg("[paper-bridge][$level] $message")
+    }
+}
+
+pub fn set_active_via_box(via_box: u64) needs { JniShim } {
+    JniShim.xb_jni_set_via_box(via_box)
+}
+
+pub fn get_active_via_box() -> u64 needs { JniShim } {
+    JniShim.xb_jni_get_via_box()
+}
+
+// ---------------------------------------------------------------------------
+// JNI callbacks (Java -> Blood -> BeichenMC host)
+// ---------------------------------------------------------------------------
+
+@c_fn("pb_jni_call_json")
+pub fn pb_jni_call_json(req_ptr: std.ffi.Ptr<u8>, req_len: std.ffi.CSize) -> i32 {
+    provide { JniShim } {
+        provide { std.Unsafe } {
+            let host_ctx = JniShim.pb_host_scope_ctx()
+            let host_call = JniShim.pb_host_scope_call()
+            if host_ctx == 0u64 || host_call == 0u64 {
+                let msg = std.bytes.of_str("{\"res\":\"err\",\"message\":\"callJson invoked off XBeichen tick thread\"}")
+                JniShim.xb_jni_set_native_resp(msg.view_of())
+                return 0i32
+            }
+            let req_bytes = read_ptr_bytes(req_ptr, req_len)
+            let via_box = JniShim.xb_jni_get_via_box()
+            let (host_req, req_op): (Vec<u8>, Option<str>) = if via_box != 0u64 {
+                let tr = std.hot.try_with_box_mut<ViaBridge, (Vec<u8>, Option<str>)>(via_box) { mut v =>
+                    v.translate_host_request_json(req_bytes.view_of())
+                }
+                match move tr {
+                    .Some((hr, op)) => (move hr, move op),
+                    .None => (req_bytes.clone(), .None),
+                }
+            } else {
+                (req_bytes.clone(), .None)
+            }
+            let raw_resp = match host_call_raw(host_ctx, host_call, HOST_OP_JSON, host_req.view_of()) {
+                .Ok(v) => v,
+                .Err(rc) => std.bytes.of_str("{\"res\":\"err\",\"message\":\"host op returned status ${rc}\"}"),
+            }
+            let resp: Vec<u8> = if via_box != 0u64 {
+                let tr = std.hot.try_with_box_mut<ViaBridge, Vec<u8>>(via_box) { mut v =>
+                    v.translate_host_response_json(req_op, raw_resp.view_of())
+                }
+                match move tr {
+                    .Some(out) => move out,
+                    .None => move raw_resp,
+                }
+            } else {
+                move raw_resp
+            }
+            JniShim.xb_jni_set_native_resp(resp.view_of())
+            0i32
+        }
+    }
+}
+
+@c_fn("pb_jni_send_raw_packet")
+pub fn pb_jni_send_raw_packet(
+    eid: i32,
+    packet_id: i32,
+    body_ptr: std.ffi.Ptr<u8>,
+    body_len: std.ffi.CSize,
+) -> u8 {
+    provide { JniShim } {
+        provide { std.Unsafe } {
+            let host_ctx = JniShim.pb_host_scope_ctx()
+            let host_call = JniShim.pb_host_scope_call()
+            if host_ctx == 0u64 || host_call == 0u64 {
+                return 0u8
+            }
+            let body = read_ptr_bytes(body_ptr, body_len)
+            let via_box = JniShim.xb_jni_get_via_box()
+            if via_box != 0u64 {
+                let tr = std.hot.try_with_box_mut<ViaBridge, Result<Vec<(i32, Vec<u8>)>, str>>(via_box) { mut v =>
+                    v.translate_s2c_play(eid, packet_id, body.view_of())
+                }
+                match move tr {
+                    .Some(res) => match move res {
+                        .Ok(pkts) => {
+                            if pkts.is_empty() {
+                                return 1u8
+                            }
+                            let all_ok = true
+                            for i in 0..pkts.len() {
+                                let out_id = pkts[i].0
+                                let out_body = pkts[i].1.view_of()
+                                let buf = pack_send_packet(eid, out_id, out_body)
+                                match host_call_raw(host_ctx, host_call, HOST_OP_SEND_RAW_PACKET_BIN, buf.view_of()) {
+                                    .Ok(_) => {},
+                                    .Err(_) => { all_ok = false },
+                                }
+                            }
+                            if all_ok {
+                                return 1u8
+                            }
+                            return 0u8
+                        },
+                        .Err(_) => { return 0u8 },
+                    },
+                    .None => {},
+                }
+            }
+            let buf = pack_send_packet(eid, packet_id, body.view_of())
+            match host_call_raw(host_ctx, host_call, HOST_OP_SEND_RAW_PACKET_BIN, buf.view_of()) {
+                .Ok(_) => 1u8,
+                .Err(_) => 0u8,
+            }
+        }
+    }
+}
+
+@c_fn("pb_jni_broadcast_raw_packet")
+pub fn pb_jni_broadcast_raw_packet(
+    world_ptr: std.ffi.Ptr<u8>,
+    wlen: std.ffi.CSize,
+    packet_id: i32,
+    body_ptr: std.ffi.Ptr<u8>,
+    body_len: std.ffi.CSize,
+) -> u8 {
+    provide { JniShim } {
+        provide { std.Unsafe } {
+            let host_ctx = JniShim.pb_host_scope_ctx()
+            let host_call = JniShim.pb_host_scope_call()
+            if host_ctx == 0u64 || host_call == 0u64 {
+                return 0u8
+            }
+            let world = read_ptr_bytes(world_ptr, wlen)
+            let body = read_ptr_bytes(body_ptr, body_len)
+            let via_box = JniShim.xb_jni_get_via_box()
+            if via_box != 0u64 {
+                let tr = std.hot.try_with_box_mut<ViaBridge, Result<Vec<(i32, Vec<u8>)>, str>>(via_box) { mut v =>
+                    v.translate_s2c_play_broadcast(packet_id, body.view_of())
+                }
+                match move tr {
+                    .Some(res) => match move res {
+                        .Ok(pkts) => {
+                            if pkts.is_empty() {
+                                return 1u8
+                            }
+                            let all_ok = true
+                            for i in 0..pkts.len() {
+                                let out_id = pkts[i].0
+                                let out_body = pkts[i].1.view_of()
+                                let buf = pack_broadcast_packet(world.view_of(), out_id, out_body)
+                                match host_call_raw(host_ctx, host_call, HOST_OP_BROADCAST_RAW_PACKET_BIN, buf.view_of()) {
+                                    .Ok(_) => {},
+                                    .Err(_) => { all_ok = false },
+                                }
+                            }
+                            if all_ok {
+                                return 1u8
+                            }
+                            return 0u8
+                        },
+                        .Err(_) => { return 0u8 },
+                    },
+                    .None => {},
+                }
+            }
+            let buf = pack_broadcast_packet(world.view_of(), packet_id, body.view_of())
+            match host_call_raw(host_ctx, host_call, HOST_OP_BROADCAST_RAW_PACKET_BIN, buf.view_of()) {
+                .Ok(_) => 1u8,
+                .Err(_) => 0u8,
+            }
+        }
+    }
+}
+
+@c_fn("pb_jni_get_block_state_id")
+pub fn pb_jni_get_block_state_id(
+    world_ptr: std.ffi.Ptr<u8>,
+    wlen: std.ffi.CSize,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> i32 {
+    provide { JniShim } {
+        provide { std.Unsafe } {
+            let world = read_ptr_bytes(world_ptr, wlen)
+            jni_get_block_state(HOST_OP_GET_BLOCK_STATE_ID_BIN, world.view_of(), x, y, z)
+        }
+    }
+}
+
+@c_fn("pb_jni_get_block_state_id_if_loaded")
+pub fn pb_jni_get_block_state_id_if_loaded(
+    world_ptr: std.ffi.Ptr<u8>,
+    wlen: std.ffi.CSize,
+    x: i32,
+    y: i32,
+    z: i32,
+) -> i32 {
+    provide { JniShim } {
+        provide { std.Unsafe } {
+            let world = read_ptr_bytes(world_ptr, wlen)
+            jni_get_block_state(HOST_OP_GET_BLOCK_STATE_ID_IF_LOADED_BIN, world.view_of(), x, y, z)
+        }
+    }
+}
+
+@c_fn("pb_jni_set_block_state_id")
+pub fn pb_jni_set_block_state_id(
+    world_ptr: std.ffi.Ptr<u8>,
+    wlen: std.ffi.CSize,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: i32,
+    flags: i32,
+) -> u8 {
+    provide { JniShim } {
+        provide { std.Unsafe } {
+            let host_ctx = JniShim.pb_host_scope_ctx()
+            let host_call = JniShim.pb_host_scope_call()
+            if host_ctx == 0u64 || host_call == 0u64 {
+                return 0u8
+            }
+            if state_id < 0i32 {
+                return 0u8
+            }
+            let world = read_ptr_bytes(world_ptr, wlen)
+            let via_box = JniShim.xb_jni_get_via_box()
+            let host_state_id: u32 = if via_box != 0u64 {
+                let mapped = std.hot.try_with_box_mut<ViaBridge, Option<u32>>(via_box) { mut v =>
+                    v.map_block_state_paper_to_host(state_id.to_u32())
+                }
+                match mapped {
+                    .Some(.Some(m)) => m,
+                    .Some(.None) => 0u32,
+                    .None => state_id.to_u32(),
+                }
+            } else {
+                state_id.to_u32()
+            }
+            let buf = std.bytes.Bytes.with_capacity(19u64 + world.len())
+            buf.push_u16_le(world.len().to_u16())
+            buf.push_bytes(world.view_of())
+            buf.push_u32_le(x.to_u32())
+            buf.push_u32_le(y.to_u32())
+            buf.push_u32_le(z.to_u32())
+            buf.push_u32_le(host_state_id)
+            buf.push_byte(flags.to_u8())
+            match host_call_raw(host_ctx, host_call, HOST_OP_SET_BLOCK_STATE_ID_BIN, buf.view_of()) {
+                .Ok(resp) => {
+                    if resp.len() > 0u64 && resp[0] != 0u8 {
+                        1u8
+                    } else {
+                        0u8
+                    }
+                },
+                .Err(_) => 0u8,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Embedded JVM handle
+// ---------------------------------------------------------------------------
+
+pub struct JvmInitArgs {
+    pub init_json: str,
+    pub config_json: str,
+    pub cache_dir: str,
+    pub plugins_dir: str,
+}
+
+@derive(Copy)
+pub struct EmbeddedJvm {
+    pub vm_handle: u64,
+}
+
+pub fn EmbeddedJvm.start(
+    config: BridgeConfig,
+    libjvm_path: str,
+    native_dir: str,
+    patched: PatchedPaper,
+) -> Result<EmbeddedJvm, str> needs { std.sys.Fs, JniShim } {
+    let bridge_jar = std.path.join(native_dir, "paper-bridge.jar")
+    let agent_jar = std.path.join(native_dir, "paper-bridge-agent.jar")
+    if !fs_exists(bridge_jar) {
+        return .Err("missing $bridge_jar beside the native bridge library")
+    }
+    if !fs_exists(agent_jar) {
+        return .Err("missing $agent_jar beside the native bridge library")
+    }
+    let parts: Vec<str> = []
+    parts.push(bridge_jar.clone())
+    parts.push(patched.server_jar.clone())
+    for i in 0..patched.library_jars.len() {
+        parts.push(patched.library_jars[i].clone())
+    }
+    let classpath = std.text.join(parts, ":")
+    let opts: Vec<str> = []
+    opts.push("-Djava.class.path=${classpath}")
+    opts.push("-javaagent:${agent_jar}")
+    opts.push("--add-opens=java.base/java.lang=ALL-UNNAMED")
+    opts.push("--add-opens=java.base/java.lang.reflect=ALL-UNNAMED")
+    opts.push("--add-opens=java.base/java.util=ALL-UNNAMED")
+    opts.push("--add-opens=java.base/java.io=ALL-UNNAMED")
+    opts.push("--add-opens=java.base/java.net=ALL-UNNAMED")
+    opts.push("--add-opens=java.base/sun.nio.ch=ALL-UNNAMED")
+    opts.push("--enable-native-access=ALL-UNNAMED")
+    opts.push("-Djava.awt.headless=true")
+    let has_xss = false
+    for i in 0..config.jvm_args.len() {
+        if config.jvm_args[i].starts_with("-Xss") {
+            has_xss = true
+        }
+        opts.push(config.jvm_args[i].clone())
+    }
+    // HotSpot's default 1 MiB primordial-thread stack guard page collides with
+    // Pure-Blood's large stack-clash probes (~112 KiB frames) during Java->Blood
+    // host callbacks. Reserve a 16 MiB stack unless the operator set -Xss.
+    if !has_xss {
+        opts.push("-Xss16m")
+    }
+    let packed = std.bytes.Bytes.new()
+    for i in 0..opts.len() {
+        packed.push_str(opts[i])
+        packed.push_byte(0u8)
+    }
+    let n_opts = opts.len().to_u32()
+    provide { std.mem.Arena } {
+        let c_path = try {
+            std.ffi.CStr.from_str(libjvm_path)?
+        } catch {
+            std.Malformed { .. } => return .Err("libjvm path contains interior NUL byte"),
+        }
+        let vm_handle = JniShim.xb_jni_start_vm(c_path, packed.view_of(), n_opts)
+        if vm_handle == 0u64 {
+            return .Err(last_error_text())
+        }
+        .Ok(EmbeddedJvm { vm_handle: vm_handle })
+    }
+}
+
+pub fn EmbeddedJvm.initialize(
+    j: EmbeddedJvm,
+    args: JvmInitArgs,
+) -> Result<(), str> needs { JniShim } {
+    provide { std.mem.Arena } {
+        let c_init = try {
+            std.ffi.CStr.from_str(args.init_json)?
+        } catch {
+            std.Malformed { .. } => return .Err("init_json contains interior NUL byte"),
+        }
+        let c_cfg = try {
+            std.ffi.CStr.from_str(args.config_json)?
+        } catch {
+            std.Malformed { .. } => return .Err("config_json contains interior NUL byte"),
+        }
+        let c_cache = try {
+            std.ffi.CStr.from_str(args.cache_dir)?
+        } catch {
+            std.Malformed { .. } => return .Err("cache_dir contains interior NUL byte"),
+        }
+        let c_plugins = try {
+            std.ffi.CStr.from_str(args.plugins_dir)?
+        } catch {
+            std.Malformed { .. } => return .Err("plugins_dir contains interior NUL byte"),
+        }
+        let rc = JniShim.xb_jni_initialize(j.vm_handle, c_init, c_cfg, c_cache, c_plugins)
+        if rc != 0i32 {
+            return .Err(last_error_text())
+        }
+        .Ok(())
+    }
+}
+
+pub fn EmbeddedJvm.on_tick(j: EmbeddedJvm, tick: u64) -> Result<(), str> needs { JniShim } {
+    let rc = JniShim.xb_jni_on_tick(j.vm_handle, tick.to_i64())
+    if rc != 0i32 {
+        return .Err(last_error_text())
+    }
+    .Ok(())
+}
+
+pub fn EmbeddedJvm.on_event(
+    j: EmbeddedJvm,
+    kind: u32,
+    payload: [u8],
+) -> Result<Option<Vec<u8>>, str> needs { JniShim } {
+    let rc = JniShim.xb_jni_on_event(j.vm_handle, kind.to_i32(), payload)
+    if rc < 0i32 {
+        return .Err(last_error_text())
+    }
+    if rc == 0i32 {
+        return .Ok(.None)
+    }
+    .Ok(.Some(take_jni_result()))
+}
+
+pub fn EmbeddedJvm.on_command(
+    j: EmbeddedJvm,
+    req: [u8],
+) -> Result<Option<Vec<u8>>, str> needs { JniShim } {
+    let rc = JniShim.xb_jni_on_command(j.vm_handle, req)
+    if rc < 0i32 {
+        return .Err(last_error_text())
+    }
+    if rc == 0i32 {
+        return .Ok(.None)
+    }
+    .Ok(.Some(take_jni_result()))
+}
+
+pub fn EmbeddedJvm.on_tab_complete(
+    j: EmbeddedJvm,
+    req: [u8],
+) -> Result<Option<Vec<u8>>, str> needs { JniShim } {
+    let rc = JniShim.xb_jni_on_tab_complete(j.vm_handle, req)
+    if rc < 0i32 {
+        return .Err(last_error_text())
+    }
+    if rc == 0i32 {
+        return .Ok(.None)
+    }
+    .Ok(.Some(take_jni_result()))
+}
+
+pub fn EmbeddedJvm.listened_events_mask(j: EmbeddedJvm) -> u64 needs { JniShim } {
+    JniShim.xb_jni_listened_events_mask(j.vm_handle)
+}
+
+pub fn EmbeddedJvm.owns_command(j: EmbeddedJvm, label: str) -> bool needs { JniShim } {
+    provide { std.mem.Arena } {
+        let c_label = try {
+            std.ffi.CStr.from_str(label)?
+        } catch {
+            std.Malformed { .. } => return false,
+        }
+        let rc = JniShim.xb_jni_owns_command(j.vm_handle, c_label)
+        rc != 0u8
+    }
+}
+
+pub fn EmbeddedJvm.shutdown(j: EmbeddedJvm) needs { JniShim } {
+    let _rc = JniShim.xb_jni_shutdown(j.vm_handle)
+}
+
+// ---------------------------------------------------------------------------
+// Public cdylib exports for JDK 25 FFM & standalone System.load (JNI_OnLoad)
+// Hot-path calls via XbFfmBridgeTable bypass these and hit pure C directly.
+// ---------------------------------------------------------------------------
+
+@c_fn("JNI_OnLoad")
+pub fn pb_export_jni_onload(vm: u64, reserved: u64) -> i32 {
+    provide { JniShim } {
+        JniShim.xb_c_jni_onload(vm, reserved)
+    }
+}
+
+@c_fn("xb_ffm_get_table")
+pub fn pb_export_ffm_get_table() -> u64 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_get_table()
+    }
+}
+
+@c_fn("xb_ffm_get_block")
+pub fn pb_export_ffm_get_block(
+    world: std.ffi.Ptr<u8>,
+    wlen: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    if_loaded: u32,
+) -> i32 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_get_block(world, wlen, x, y, z, if_loaded)
+    }
+}
+
+@c_fn("xb_ffm_set_block")
+pub fn pb_export_ffm_set_block(
+    world: std.ffi.Ptr<u8>,
+    wlen: u32,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: i32,
+    flags: i32,
+) -> i32 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_set_block(world, wlen, x, y, z, state_id, flags)
+    }
+}
+
+@c_fn("xb_ffm_send_packet")
+pub fn pb_export_ffm_send_packet(
+    eid: i32,
+    packet_id: i32,
+    body: std.ffi.Ptr<u8>,
+    body_len: u32,
+) -> i32 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_send_packet(eid, packet_id, body, body_len)
+    }
+}
+
+@c_fn("xb_ffm_broadcast_packet")
+pub fn pb_export_ffm_broadcast_packet(
+    world: std.ffi.Ptr<u8>,
+    wlen: u32,
+    packet_id: i32,
+    body: std.ffi.Ptr<u8>,
+    body_len: u32,
+) -> i32 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_broadcast_packet(world, wlen, packet_id, body, body_len)
+    }
+}
+
+@c_fn("xb_ffm_call_json")
+pub fn pb_export_ffm_call_json(req_len: u32) -> i32 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_call_json(req_len)
+    }
+}
+
+@c_fn("xb_ffm_world_query")
+pub fn pb_export_ffm_world_query(
+    sub_op: u32,
+    world: std.ffi.Ptr<u8>,
+    wlen: u32,
+    a: i32,
+    b: i32,
+    c: i32,
+    extra: std.ffi.Ptr<u8>,
+    extra_len: u32,
+) -> i32 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_world_query(sub_op, world, wlen, a, b, c, extra, extra_len)
+    }
+}
+
+@c_fn("xb_ffm_entity_query")
+pub fn pb_export_ffm_entity_query(
+    sub_op: u32,
+    eid: i32,
+    arg1: i32,
+    extra: std.ffi.Ptr<u8>,
+    extra_len: u32,
+) -> i32 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_entity_query(sub_op, eid, arg1, extra, extra_len)
+    }
+}
+
+@c_fn("xb_ffm_flush_ring")
+pub fn pb_export_ffm_flush_ring(record_count: u32, total_bytes: u32) -> i32 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_flush_ring(record_count, total_bytes)
+    }
+}
+
+@c_fn("xb_ffm_overflow_len")
+pub fn pb_export_ffm_overflow_len() -> u64 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_overflow_len()
+    }
+}
+
+@c_fn("xb_ffm_copy_overflow")
+pub fn pb_export_ffm_copy_overflow(dst: std.ffi.MutPtr<u8>, cap: u64) -> u64 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_copy_overflow(dst, cap)
+    }
+}
+
+@c_fn("xb_ffm_bench_set_loopback")
+pub fn pb_export_ffm_bench_set_loopback(enabled: i32) -> i32 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_bench_set_loopback(enabled)
+    }
+}
+
+@c_fn("xb_ffm_bench_stats")
+pub fn pb_export_ffm_bench_stats(reset: u32) -> u64 {
+    provide { JniShim } {
+        JniShim.xb_c_ffm_bench_stats(reset)
+    }
+}

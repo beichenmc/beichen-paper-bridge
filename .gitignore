@@ -1,0 +1,23 @@
+# Build outputs & Blood store
+.blood/
+dist/
+*.so
+*.dylib
+*.dll
+*.a
+
+# Runtime Paperclip / Mojang / EULA artifacts (NEVER commit)
+paper-bridge-cache/
+paper-plugins/
+vanilla-data/
+eula.txt
+*.nbt
+*.mca
+*.class
+
+# Gradle build outputs (keep gradle-wrapper.jar!)
+java/.gradle/
+java/build/
+java/*/build/
+*.jar
+!java/gradle/wrapper/gradle-wrapper.jar

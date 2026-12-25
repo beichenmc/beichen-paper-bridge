@@ -1,0 +1,21 @@
+Package {
+    name: "xb_paper_bridge"
+    version: "0.1.6"
+    src: "pkg/xb_paper_bridge"
+    ffi: Ffi {
+        symbols: [
+            "beichen_native_addon_init",
+            "pb_*",
+            "xb_jni_*",
+            "xb_ffm_*",
+            "JNI_OnLoad",
+            "xb_shim_*",
+            "xb_c_*",
+        ]
+        linux: Link {
+            c_sources: ["c_shim/jni_shim.c"]
+            include_dirs: ["c_shim"]
+            libs: ["dl"]
+        }
+    }
+}

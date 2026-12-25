@@ -1,0 +1,573 @@
+/// Local EULA-gated Paperclip download, SHA-256 verification, `-Dpaperclip.patchonly=true`
+/// execution, and Java/libjvm discovery. Never bundles or commits Mojang/Paper JARs.
+namespace xb_paper_bridge
+
+priv const MAX_PAPERCLIP_BYTES: u64 = 268435456u64
+priv const PATCHONLY_TIMEOUT_NS: u64 = 300_000_000_000u64
+priv const DOWNLOAD_TIMEOUT_NS: u64 = 200_000_000_000u64
+
+pub struct PatchedPaper {
+    pub cache_dir: str,
+    pub server_jar: str,
+    pub library_jars: Vec<str>
+}
+
+priv struct PatchedManifest {
+    paper_version: str,
+    paper_build: u32,
+    paperclip_sha256: str,
+    server_jar_sha256: str,
+    library_count: u64
+}
+
+priv fn pc_stat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+priv fn pc_path_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match pc_stat_opt(path) {
+        .Some(st) => st.kind is .File,
+        .None => false,
+    }
+}
+
+priv fn pc_path_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    match pc_stat_opt(path) {
+        .Some(st) => st.kind is .Dir,
+        .None => false,
+    }
+}
+
+priv fn pc_remove_if_exists(path: str) needs { std.sys.Fs } {
+    let _removed: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn pc_exit_ok(status: std.sys.Exit) -> bool {
+    match status {
+        .Code { code } => code == 0u8,
+        .Signal { .. } => false,
+        .Unknown => false,
+    }
+}
+
+/// Case-insensitive `*.jar` filename check used for the idle-skip plugin scan.
+priv fn pc_jar_extension_ci(name: str) -> bool {
+    let n = name.len()
+    if n < 4u64 {
+        return false
+    }
+    let dot = name.byte(n - 4u64)
+    let j = name.byte(n - 3u64)
+    let a = name.byte(n - 2u64)
+    let r = name.byte(n - 1u64)
+    dot == 46u8
+        && (j == 74u8 || j == 106u8)
+        && (a == 65u8 || a == 97u8)
+        && (r == 82u8 || r == 114u8)
+}
+
+/// Exact lowercase `.jar` suffix (dot after at least one filename byte).
+priv fn pc_jar_extension_exact(name: str) -> bool {
+    let n = name.len()
+    if n < 5u64 {
+        return false
+    }
+    if name.byte(n - 4u64) != 46u8 {
+        return false
+    }
+    name.byte(n - 3u64) == 106u8
+        && name.byte(n - 2u64) == 97u8
+        && name.byte(n - 1u64) == 114u8
+}
+
+pub fn has_jar_plugins(plugins_dir: str) -> bool needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(plugins_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = entries_opt else {
+        return false
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if entries[i].kind is .File
+            && !name.starts_with(".")
+            && pc_jar_extension_ci(name) {
+            return true
+        }
+    }
+    false
+}
+
+pub fn verify_local_eula_file(server_root: str) -> Result<(), str> needs { std.sys.Fs } {
+    let path = std.path.join(server_root, "eula.txt")
+    if !pc_path_is_file(path) {
+        return .Ok(())
+    }
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        return .Err("read ${path}")
+    }
+    let lines = text.lines()
+    for i in 0..lines.len() {
+        let raw = lines[i].clone()
+        let hash_pos: Option<u64> = try {
+            .Some(raw.find("#")?)
+        } catch {
+            NotFound => .None,
+        }
+        let line = match hash_pos {
+            .Some(cp) => raw[0..cp].trim(),
+            .None => raw.trim(),
+        }
+        if line.is_empty() {
+            continue
+        }
+        let eq_pos: Option<u64> = try {
+            .Some(line.find("=")?)
+        } catch {
+            NotFound => .None,
+        }
+        let .Some(eq) = eq_pos else {
+            continue
+        }
+        let key = line[0..eq].trim()
+        let val = line[(eq + 1u64)..line.len()].trim()
+        if std.text.eq_ignore_ascii_case(key, "eula") && std.text.eq_ignore_ascii_case(val, "true") {
+            return .Ok(())
+        }
+    }
+    .Err("${path} does not have eula=true; refusing to prepare Paperclip")
+}
+
+pub fn sha256_file_hex(path: str) -> Result<str, str> needs { std.sys.Fs } {
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else {
+        return .Err("failed to read ${path}")
+    }
+    let digest = std.crypto.sha256(bytes.view_of())
+    .Ok(std.enc.hex_str_in(digest, .Lower))
+}
+
+pub fn discover_java_bin(config: BridgeConfig) -> str needs { std.sys.Fs, std.sys.Env } {
+    if config.java_bin is .Some(p) {
+        if pc_path_is_file(p) {
+            return p.clone()
+        }
+    }
+    if std.sys.Env.var("JAVA_HOME") is .Some(jh) {
+        let cand = std.path.join(std.path.join(jh, "bin"), "java")
+        if pc_path_is_file(cand) {
+            return cand
+        }
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        let cand = std.path.join(std.path.join(std.path.join(std.path.join(home, "jdk"), "jdk-25"), "bin"), "java")
+        if pc_path_is_file(cand) {
+            return cand
+        }
+    }
+    let fixed: Vec<str> = [
+        "/opt/java/openjdk/bin/java",
+        "/usr/lib/jvm/java-25-openjdk/bin/java",
+        "/usr/bin/java",
+    ]
+    for i in 0..fixed.len() {
+        if pc_path_is_file(fixed[i]) {
+            return fixed[i].clone()
+        }
+    }
+    "java"
+}
+
+pub fn discover_libjvm(config: BridgeConfig) -> Result<str, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if config.libjvm_path is .Some(p) {
+        if pc_path_is_file(p) {
+            return .Ok(p.clone())
+        }
+        return .Err("configured libjvm_path does not exist: ${p}")
+    }
+    let roots: Vec<str> = []
+    if std.sys.Env.var("JAVA_HOME") is .Some(jh) {
+        roots.push(jh.clone())
+    }
+    if std.sys.Env.var("HOME") is .Some(home) {
+        roots.push(std.path.join(std.path.join(home, "jdk"), "jdk-25"))
+    }
+    roots.push("/opt/java/openjdk")
+    roots.push("/usr/lib/jvm/java-25-openjdk")
+    roots.push("/usr/lib/jvm/temurin-25-jdk")
+    roots.push("/usr/lib/jvm/default-java")
+    let rels: Vec<str> = [
+        "lib/server/libjvm.so",
+        "lib/amd64/server/libjvm.so",
+        "lib/aarch64/server/libjvm.so",
+        "lib/server/libjvm.dylib",
+    ]
+    for ri in 0..roots.len() {
+        for rj in 0..rels.len() {
+            let cand = std.path.join(roots[ri], rels[rj])
+            if pc_path_is_file(cand) {
+                return .Ok(cand)
+            }
+        }
+    }
+
+    // Fallback: ask `java -XshowSettings:properties -version` for `java.home`.
+    let java_bin = discover_java_bin(config)
+    let cmd = std.sys.command(java_bin)
+    std.sys.arg(mut cmd, "-XshowSettings:properties")
+    std.sys.arg(mut cmd, "-version")
+    std.sys.timeout(mut cmd, 10_000_000_000u64)
+    let out_opt: Option<std.sys.BytesOutput> = try {
+        .Some(std.sys.run_bytes(cmd, 1048576u64)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if out_opt is .Some(out) {
+        let text_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(out.stderr.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if text_opt is .Some(text) {
+            let prefix = "java.home ="
+            let lines = text.lines()
+            for i in 0..lines.len() {
+                let trimmed = lines[i].trim()
+                if trimmed.starts_with(prefix) {
+                    let home = trimmed[prefix.len()..trimmed.len()].trim()
+                    for rj in 0..rels.len() {
+                        let cand = std.path.join(home, rels[rj])
+                        if pc_path_is_file(cand) {
+                            return .Ok(cand)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    .Err("unable to locate libjvm.so (set JAVA_HOME or paper-bridge.toml libjvm_path)")
+}
+
+priv fn pc_collect_jars_recursive(dir: str, mut out: Vec<str>) -> Result<(), str> needs { std.sys.Fs } {
+    let entries_opt: Option<Vec<std.sys.DirEntry>> = try {
+        .Some(std.sys.Fs.list(dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(entries) = entries_opt else {
+        return .Ok(())
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        let kind = entries[i].kind
+        let full = std.path.join(dir, name)
+        if kind is .Dir {
+            pc_collect_jars_recursive(full, mut out)?
+        } else if kind is .File && pc_jar_extension_exact(name) {
+            out.push(full)
+        }
+    }
+    .Ok(())
+}
+
+priv fn pc_manifest_field_str(c: std.json.Cursor, key: str) -> Option<str> {
+    let v_opt: Option<std.json.Cursor> = try {
+        .Some(c.field(key)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = v_opt else {
+        return .None
+    }
+    try {
+        .Some(v.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn pc_manifest_field_u64(c: std.json.Cursor, key: str) -> Option<u64> {
+    let v_opt: Option<std.json.Cursor> = try {
+        .Some(c.field(key)?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(v) = v_opt else {
+        return .None
+    }
+    try {
+        .Some(v.as_u64()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn pc_read_patched_manifest(path: str) -> Option<PatchedManifest> needs { std.sys.Fs } {
+    let text_opt: Option<str> = try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        return .None
+    }
+    let raw = std.bytes.of_str(text)
+    let c = std.json.Cursor.new(raw.view_of())
+    let pv_opt = pc_manifest_field_str(c, "paper_version")
+    let .Some(paper_version) = pv_opt else {
+        return .None
+    }
+    let pb_opt = pc_manifest_field_u64(c, "paper_build")
+    let .Some(paper_build_u64) = pb_opt else {
+        return .None
+    }
+    if paper_build_u64 > 4294967295u64 {
+        return .None
+    }
+    let pcs_opt = pc_manifest_field_str(c, "paperclip_sha256")
+    let .Some(paperclip_sha256) = pcs_opt else {
+        return .None
+    }
+    let sjs_opt = pc_manifest_field_str(c, "server_jar_sha256")
+    let .Some(server_jar_sha256) = sjs_opt else {
+        return .None
+    }
+    let lc_opt = pc_manifest_field_u64(c, "library_count")
+    let .Some(library_count) = lc_opt else {
+        return .None
+    }
+    .Some(PatchedManifest {
+        paper_version: paper_version,
+        paper_build: paper_build_u64.to_u32(),
+        paperclip_sha256: paperclip_sha256,
+        server_jar_sha256: server_jar_sha256,
+        library_count: library_count,
+    })
+}
+
+priv fn pc_encode_patched_manifest(
+    paper_version: str,
+    paper_build: u32,
+    paperclip_sha256: str,
+    server_jar_sha256: str,
+    library_count: u64,
+) -> str {
+    let b = std.bytes.Bytes.with_capacity(256u64)
+    b.push_str("{\"paper_version\":")
+    json_push_str(mut b, paper_version)
+    b.push_str(",\"paper_build\":")
+    b.push_u64(paper_build.to_u64())
+    b.push_str(",\"paperclip_sha256\":")
+    json_push_str(mut b, paperclip_sha256)
+    b.push_str(",\"server_jar_sha256\":")
+    json_push_str(mut b, server_jar_sha256)
+    b.push_str(",\"library_count\":")
+    b.push_u64(library_count)
+    b.push_byte(125u8)
+    b.to_str() ?? ""
+}
+
+priv fn pc_download_verified(url: str, dest: str, expected_sha256: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Process } {
+    let tmp = "${dest}.tmp"
+    let cmd = std.sys.command("curl")
+    std.sys.arg(mut cmd, "-fsSL")
+    std.sys.arg(mut cmd, "--connect-timeout")
+    std.sys.arg(mut cmd, "15")
+    std.sys.arg(mut cmd, "--max-time")
+    std.sys.arg(mut cmd, "180")
+    std.sys.arg(mut cmd, "--max-filesize")
+    std.sys.arg(mut cmd, std.text.show(MAX_PAPERCLIP_BYTES))
+    std.sys.arg(mut cmd, "-A")
+    std.sys.arg(mut cmd, "xbeichen-paper-bridge/0.1.6")
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, tmp)
+    std.sys.arg(mut cmd, url)
+    std.sys.timeout(mut cmd, DOWNLOAD_TIMEOUT_NS)
+    let out_opt: Option<std.sys.BytesOutput> = try {
+        .Some(std.sys.run_bytes(cmd, 1048576u64)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(out) = out_opt else {
+        pc_remove_if_exists(tmp)
+        return .Err("failed to invoke curl for ${url}")
+    }
+    if out.spawn is .Some(_) {
+        pc_remove_if_exists(tmp)
+        return .Err("failed to spawn curl for ${url}")
+    }
+    if out.timed_out {
+        pc_remove_if_exists(tmp)
+        return .Err("Paperclip download timed out for ${url}")
+    }
+    if !pc_exit_ok(out.status) {
+        pc_remove_if_exists(tmp)
+        return .Err("curl failed for ${url}: ${out.status}")
+    }
+    let actual = match sha256_file_hex(tmp) {
+        .Ok(h) => h,
+        .Err(_) => {
+            pc_remove_if_exists(tmp)
+            return .Err("failed to hash downloaded Paperclip from ${url}")
+        },
+    }
+    if !std.text.eq_ignore_ascii_case(actual, expected_sha256) {
+        pc_remove_if_exists(tmp)
+        return .Err("Paperclip SHA-256 mismatch for ${url}: expected ${expected_sha256}, got ${actual}")
+    }
+    let moved: bool = try {
+        std.sys.Fs.rename(tmp, dest)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !moved {
+        pc_remove_if_exists(tmp)
+        return .Err("failed to move downloaded Paperclip into ${dest}")
+    }
+    .Ok(())
+}
+
+pub fn ensure_patched_paper(
+    config: BridgeConfig,
+    server_root: str,
+    eula_accepted: bool,
+) -> Result<PatchedPaper, str> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !eula_accepted {
+        return .Err("Minecraft EULA not accepted (set eula=true in eula.txt before enabling beichen-paper-bridge)")
+    }
+    verify_local_eula_file(server_root)?
+    let cache_dir = resolve_bridge_path(server_root, config.cache_dir)
+    let _ = try {
+        std.sys.Fs.make_dir_all(cache_dir)?
+    } catch {
+        std.sys.IoError { .. } => return .Err("create cache dir ${cache_dir}"),
+    }
+
+    let jar_name = "paper-${config.paper_version}-${config.paper_build}.jar"
+    let paperclip_jar = std.path.join(cache_dir, jar_name)
+    let version_dir = std.path.join(std.path.join(cache_dir, "versions"), config.paper_version)
+    let expected_server_jar = std.path.join(version_dir, "paper-${config.paper_version}.jar")
+    let libs_dir = std.path.join(cache_dir, "libraries")
+    let manifest_path = std.path.join(cache_dir, ".paper-bridge-manifest.json")
+
+    let needs_download = true
+    if pc_path_is_file(paperclip_jar) {
+        let actual = sha256_file_hex(paperclip_jar)?
+        needs_download = !std.text.eq_ignore_ascii_case(actual, config.paper_sha256)
+    }
+    if needs_download {
+        pc_download_verified(config.paper_url, paperclip_jar, config.paper_sha256)?
+    }
+
+    let cache_valid = false
+    if pc_path_is_file(expected_server_jar) && pc_path_is_dir(libs_dir) {
+        let manifest_opt = pc_read_patched_manifest(manifest_path)
+        if manifest_opt is .Some(manifest) {
+            if manifest.paper_version == config.paper_version
+                && manifest.paper_build == config.paper_build
+                && std.text.eq_ignore_ascii_case(manifest.paperclip_sha256, config.paper_sha256)
+                && manifest.library_count > 0u64 {
+                let srv_sha_opt: Option<str> = match sha256_file_hex(expected_server_jar) {
+                    .Ok(h) => .Some(h),
+                    .Err(_) => .None,
+                }
+                if srv_sha_opt is .Some(srv_sha) {
+                    if std.text.eq_ignore_ascii_case(srv_sha, manifest.server_jar_sha256) {
+                        let quick_libs: Vec<str> = []
+                        let listed: bool = match pc_collect_jars_recursive(libs_dir, mut quick_libs) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+                        if listed && quick_libs.len() >= manifest.library_count {
+                            cache_valid = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if !cache_valid {
+        let java_bin = discover_java_bin(config)
+        let cmd = std.sys.command(java_bin)
+        std.sys.arg(mut cmd, "-Dpaperclip.patchonly=true")
+        std.sys.arg(mut cmd, "-jar")
+        std.sys.arg(mut cmd, jar_name)
+        std.sys.in_dir(mut cmd, cache_dir)
+        std.sys.timeout(mut cmd, PATCHONLY_TIMEOUT_NS)
+        let out_opt: Option<std.sys.BytesOutput> = try {
+            .Some(std.sys.run_bytes(cmd, 1048576u64)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(out) = out_opt else {
+            return .Err("failed to invoke ${java_bin} for Paperclip patchonly")
+        }
+        if out.timed_out {
+            return .Err("Paperclip patchonly timed out after 300s")
+        }
+        if !pc_exit_ok(out.status) {
+            return .Err("Paperclip patchonly exited with ${out.status}")
+        }
+    }
+
+    if !pc_path_is_file(expected_server_jar) {
+        return .Err("patched Paper server jar not found at expected path ${expected_server_jar}")
+    }
+
+    let library_jars: Vec<str> = []
+    pc_collect_jars_recursive(libs_dir, mut library_jars)?
+    if library_jars.is_empty() {
+        return .Err("Paperclip libraries directory ${libs_dir} contains no JAR files")
+    }
+    library_jars.sort()
+
+    if !cache_valid {
+        let server_jar_sha256 = sha256_file_hex(expected_server_jar)?
+        let json = pc_encode_patched_manifest(config.paper_version, config.paper_build, config.paper_sha256, server_jar_sha256, library_jars.len())
+        let tmp_m = "${cache_dir}/.paper-bridge-manifest.tmp"
+        let wrote: bool = try {
+            std.sys.write_text(tmp_m, json)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        if wrote {
+            let _moved: bool = try {
+                std.sys.Fs.rename(tmp_m, manifest_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+        }
+    }
+
+    .Ok(PatchedPaper {
+        cache_dir: cache_dir,
+        server_jar: expected_server_jar,
+        library_jars: library_jars,
+    })
+}

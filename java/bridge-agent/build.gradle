@@ -1,0 +1,24 @@
+plugins {
+    id 'java'
+}
+
+dependencies {
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+jar {
+    archiveFileName = 'paper-bridge-agent.jar'
+    manifest {
+        attributes(
+            'Premain-Class': 'org.beichenmc.paperbridge.agent.BridgeAgent',
+            'Agent-Class': 'org.beichenmc.paperbridge.agent.BridgeAgent',
+            'Can-Redefine-Classes': 'true',
+            'Can-Retransform-Classes': 'true'
+        )
+    }
+}
+
+test {
+    useJUnitPlatform()
+}

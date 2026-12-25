@@ -1,0 +1,3821 @@
+/// Cross-protocol translation layer bridging headless Paper (e.g. MC 26.3, protocol 777)
+/// with a newer or older BeichenMC host (e.g. MC 26.4, protocol 778) via `BVIA0002`
+/// `mappings.bin.zlib` tables.
+///
+/// When `paper_protocol == host_protocol`, no table lookups occur and every translation
+/// method returns its input unchanged (zero-overhead pass-through). The 26.4/26.4.1 patch
+/// pair (`778 <-> 779`) is also pass-through for clientbound Play packets.
+namespace xb_paper_bridge
+
+// ---------------------------------------------------------------------------
+// Protocol versions (763..=779 -> slot index 0..=16)
+// ---------------------------------------------------------------------------
+
+pub const BASE_TABLE_COUNT: u64 = 16u64
+pub const VERSION_COUNT: u64 = 17u64
+pub const PROTOCOL_MIN: i32 = 763i32
+pub const PROTOCOL_MAX: i32 = 779i32
+
+@derive(Copy, Eq)
+pub enum ProtocolVersion {
+    V1_20
+    V1_20_2
+    V1_20_3
+    V1_20_5
+    V1_21
+    V1_21_2
+    V1_21_4
+    V1_21_5
+    V1_21_6
+    V1_21_7
+    V1_21_9
+    V1_21_11
+    V26_1
+    V26_2
+    V26_3
+    V26_4
+    V26_4_1
+}
+
+pub fn ProtocolVersion.idx(v: ProtocolVersion) -> u64 {
+    match v {
+        .V1_20 => 0u64,
+        .V1_20_2 => 1u64,
+        .V1_20_3 => 2u64,
+        .V1_20_5 => 3u64,
+        .V1_21 => 4u64,
+        .V1_21_2 => 5u64,
+        .V1_21_4 => 6u64,
+        .V1_21_5 => 7u64,
+        .V1_21_6 => 8u64,
+        .V1_21_7 => 9u64,
+        .V1_21_9 => 10u64,
+        .V1_21_11 => 11u64,
+        .V26_1 => 12u64,
+        .V26_2 => 13u64,
+        .V26_3 => 14u64,
+        .V26_4 => 15u64,
+        .V26_4_1 => 16u64,
+    }
+}
+
+pub fn ProtocolVersion.protocol(v: ProtocolVersion) -> i32 {
+    match v {
+        .V1_20 => 763i32,
+        .V1_20_2 => 764i32,
+        .V1_20_3 => 765i32,
+        .V1_20_5 => 766i32,
+        .V1_21 => 767i32,
+        .V1_21_2 => 768i32,
+        .V1_21_4 => 769i32,
+        .V1_21_5 => 770i32,
+        .V1_21_6 => 771i32,
+        .V1_21_7 => 772i32,
+        .V1_21_9 => 773i32,
+        .V1_21_11 => 774i32,
+        .V26_1 => 775i32,
+        .V26_2 => 776i32,
+        .V26_3 => 777i32,
+        .V26_4 => 778i32,
+        .V26_4_1 => 779i32,
+    }
+}
+
+pub fn ProtocolVersion.from_protocol(proto: i32) -> Option<ProtocolVersion> {
+    match proto {
+        763 => .Some(.V1_20),
+        764 => .Some(.V1_20_2),
+        765 => .Some(.V1_20_3),
+        766 => .Some(.V1_20_5),
+        767 => .Some(.V1_21),
+        768 => .Some(.V1_21_2),
+        769 => .Some(.V1_21_4),
+        770 => .Some(.V1_21_5),
+        771 => .Some(.V1_21_6),
+        772 => .Some(.V1_21_7),
+        773 => .Some(.V1_21_9),
+        774 => .Some(.V1_21_11),
+        775 => .Some(.V26_1),
+        776 => .Some(.V26_2),
+        777 => .Some(.V26_3),
+        778 => .Some(.V26_4),
+        779 => .Some(.V26_4_1),
+        _ => .None,
+    }
+}
+
+pub fn is_supported_protocol(proto: i32) -> bool {
+    proto >= 763i32 && proto <= 779i32
+}
+
+pub fn is_26_4_patch_pair(a: i32, b: i32) -> bool {
+    (a == 778i32 && b == 779i32) || (a == 779i32 && b == 778i32)
+}
+
+priv fn protocol_slot(proto: i32) -> Option<u64> {
+    match ProtocolVersion.from_protocol(proto) {
+        .Some(v) => .Some(v.idx()),
+        .None => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mapping constants
+// ---------------------------------------------------------------------------
+
+priv const TABLE_PLAY_S2C: u64 = 4u64
+
+priv const REG_BLOCK: i32 = 0i32
+priv const REG_ITEM: i32 = 1i32
+priv const REG_ENTITY_TYPE: i32 = 2i32
+priv const REG_SOUND_EVENT: i32 = 3i32
+priv const REG_PARTICLE_TYPE: i32 = 4i32
+priv const REG_MENU: i32 = 5i32
+priv const REG_ATTRIBUTE: i32 = 6i32
+priv const REG_DATA_COMPONENT: i32 = 7i32
+priv const REG_MOB_EFFECT: i32 = 8i32
+priv const REG_BLOCK_ENTITY_TYPE: i32 = 9i32
+priv const REG_POTION: i32 = 13i32
+priv const REG_ENCHANTMENT: i32 = 18i32
+priv const REG_COUNT: u64 = 19u64
+
+priv const CANON_ADD_ENTITY: i64 = 0i64
+priv const CANON_BLOCK_ENTITY_DATA: i64 = 9i64
+priv const CANON_BLOCK_EVENT: i64 = 10i64
+priv const CANON_BLOCK_UPDATE: i64 = 11i64
+priv const CANON_CONTAINER_SET_CONTENT: i64 = 23i64
+priv const CANON_CONTAINER_SET_SLOT: i64 = 25i64
+priv const CANON_LEVEL_EVENT: i64 = 52i64
+priv const CANON_OPEN_SCREEN: i64 = 66i64
+priv const CANON_REMOVE_MOB_EFFECT: i64 = 88i64
+priv const CANON_SECTION_BLOCKS_UPDATE: i64 = 95i64
+priv const CANON_SET_CURSOR_ITEM: i64 = 108i64
+priv const CANON_SET_EQUIPMENT: i64 = 114i64
+priv const CANON_SET_PLAYER_INVENTORY: i64 = 120i64
+priv const CANON_UPDATE_MOB_EFFECT: i64 = 147i64
+
+priv const MAX_LOSSY_TAIL_CACHE: u64 = 4096u64
+
+// ---------------------------------------------------------------------------
+// Mapping tables (BVIA0002)
+// ---------------------------------------------------------------------------
+
+priv struct ViaMappings {
+    n_vers: u64,
+    pkt_c2r: Vec<Vec<Vec<i16>>>,
+    pkt_r2c: Vec<Vec<Vec<i16>>>,
+    block_up: Vec<Vec<u16>>,
+    block_down: Vec<Vec<u16>>,
+    reg_up: Vec<Vec<Vec<i16>>>,
+    reg_down: Vec<Vec<Vec<i16>>>,
+    comp_names: Vec<Vec<str>>,
+}
+
+@derive(Copy)
+priv struct MapParser {
+    bytes: [u8],
+    pos: u64,
+    failed: bool,
+}
+
+priv fn mp_need(mut p: MapParser, n: u64) -> bool {
+    if p.failed {
+        return false
+    }
+    if p.pos > p.bytes.len() || n > p.bytes.len() - p.pos {
+        p.failed = true
+        return false
+    }
+    true
+}
+
+priv fn mp_u8(mut p: MapParser) -> u8 {
+    if !mp_need(mut p, 1u64) {
+        return 0u8
+    }
+    let v = p.bytes[p.pos]
+    p.pos += 1u64
+    v
+}
+
+priv fn mp_u16_le(mut p: MapParser) -> u16 {
+    if !mp_need(mut p, 2u64) {
+        return 0u16
+    }
+    let v = p.bytes[p.pos].to_u16() | (p.bytes[p.pos + 1u64].to_u16() << 8u16)
+    p.pos += 2u64
+    v
+}
+
+priv fn mp_i16_le(mut p: MapParser) -> i16 {
+    mp_u16_le(mut p).to_i16()
+}
+
+priv fn mp_u32_le(mut p: MapParser) -> u32 {
+    if !mp_need(mut p, 4u64) {
+        return 0u32
+    }
+    let b0 = p.bytes[p.pos].to_u32()
+    let b1 = p.bytes[p.pos + 1u64].to_u32()
+    let b2 = p.bytes[p.pos + 2u64].to_u32()
+    let b3 = p.bytes[p.pos + 3u64].to_u32()
+    p.pos += 4u64
+    b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+}
+
+priv fn mp_check_magic(mut p: MapParser) -> bool {
+    if !mp_need(mut p, 8u64) {
+        return false
+    }
+    let b = p.bytes
+    let s = p.pos
+    let ok = b[s] == 66u8
+        && b[s + 1u64] == 86u8
+        && b[s + 2u64] == 73u8
+        && b[s + 3u64] == 65u8
+        && b[s + 4u64] == 48u8
+        && b[s + 5u64] == 48u8
+        && b[s + 6u64] == 48u8
+        && b[s + 7u64] == 50u8
+    if !ok {
+        p.failed = true
+        return false
+    }
+    p.pos += 8u64
+    true
+}
+
+priv fn mp_str(mut p: MapParser) -> str {
+    let len_u32 = mp_u32_le(mut p)
+    if p.failed {
+        return ""
+    }
+    let len = len_u32.to_u64()
+    if !mp_need(mut p, len) {
+        return ""
+    }
+    let start = p.pos
+    let slice = p.bytes[start..(start + len)]
+    p.pos += len
+    let text_opt: Option<str> = try {
+        .Some(std.text.from_utf8_slice(slice)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    match text_opt {
+        .Some(s) => s,
+        .None => {
+            p.failed = true
+            ""
+        }
+    }
+}
+
+priv fn mp_skip_str(mut p: MapParser) {
+    let len_u32 = mp_u32_le(mut p)
+    if p.failed {
+        return
+    }
+    let len = len_u32.to_u64()
+    if !mp_need(mut p, len) {
+        return
+    }
+    p.pos += len
+}
+
+priv fn registry_kind_index(name: str) -> i32 {
+    match name {
+        "minecraft:block" | "block" => 0i32,
+        "minecraft:item" | "item" => 1i32,
+        "minecraft:entity_type" | "entity_type" => 2i32,
+        "minecraft:sound_event" | "sound_event" => 3i32,
+        "minecraft:particle_type" | "particle_type" => 4i32,
+        "minecraft:menu" | "menu" => 5i32,
+        "minecraft:attribute" | "attribute" => 6i32,
+        "minecraft:data_component_type" | "data_component_type" => 7i32,
+        "minecraft:mob_effect" | "mob_effect" => 8i32,
+        "minecraft:block_entity_type" | "block_entity_type" => 9i32,
+        "minecraft:command_argument_type" | "command_argument_type" => 10i32,
+        "minecraft:stat_type" | "stat_type" => 11i32,
+        "minecraft:custom_stat" | "custom_stat" => 12i32,
+        "minecraft:potion" | "potion" => 13i32,
+        "minecraft:slot_display" | "slot_display" => 14i32,
+        "minecraft:recipe_display" | "recipe_display" => 15i32,
+        "minecraft:consume_effect_type" | "consume_effect_type" => 16i32,
+        "minecraft:map_decoration_type" | "map_decoration_type" => 17i32,
+        "minecraft:enchantment" | "enchantment" => 18i32,
+        _ => -1i32,
+    }
+}
+
+priv fn parse_mappings(raw: [u8], label: str) -> Result<ViaMappings, str> {
+    let p = MapParser { bytes: raw, pos: 0u64, failed: false }
+    if !mp_check_magic(mut p) {
+        return .Err("beichen-via: bad mappings archive magic in `${label}`")
+    }
+    let n_vers_u32 = mp_u32_le(mut p)
+    if p.failed {
+        return .Err("beichen-via: `${label}` is truncated (header)")
+    }
+    let n_vers = n_vers_u32.to_u64()
+    if n_vers != 16u64 && n_vers != 17u64 {
+        return .Err("beichen-via: version count mismatch in `${label}`: got ${n_vers}, expected 16 or 17")
+    }
+    let n_tables_u32 = mp_u32_le(mut p)
+    if p.failed || n_tables_u32 > 32u32 {
+        return .Err("beichen-via: invalid packet table count in `${label}`")
+    }
+    let n_tables = n_tables_u32.to_u64()
+
+    let pkt_c2r: Vec<Vec<Vec<i16>>> = []
+    let pkt_r2c: Vec<Vec<Vec<i16>>> = []
+    for _ in 0..n_tables {
+        let n_canon_u32 = mp_u32_le(mut p)
+        if p.failed || n_canon_u32 > 4096u32 {
+            return .Err("beichen-via: invalid canonical count in `${label}`")
+        }
+        let n_canon = n_canon_u32.to_u64()
+        let per_v_c2r: Vec<Vec<i16>> = []
+        let per_v_r2c: Vec<Vec<i16>> = []
+        for _v in 0..n_vers {
+            let c2r: Vec<i16> = Vec.with_capacity(n_canon)
+            let max_raw: i64 = -1i64
+            for _c in 0..n_canon {
+                let id = mp_i16_le(mut p)
+                if p.failed {
+                    return .Err("beichen-via: `${label}` is truncated (packet tables)")
+                }
+                c2r.push(id)
+                if id.to_i64() > max_raw {
+                    max_raw = id.to_i64()
+                }
+            }
+            let r2c_len: u64 = if max_raw >= 0i64 { (max_raw + 1i64).to_u64() } else { 0u64 }
+            let r2c: Vec<i16> = Vec.with_capacity(r2c_len)
+            for _r in 0..r2c_len {
+                r2c.push(-1i16)
+            }
+            for ci in 0..c2r.len() {
+                let raw_id = c2r[ci]
+                if raw_id >= 0i16 {
+                    let ri = raw_id.to_u64()
+                    if ri < r2c.len() {
+                        r2c[ri] = ci.to_i16()
+                    }
+                }
+            }
+            per_v_c2r.push(move c2r)
+            per_v_r2c.push(move r2c)
+        }
+        pkt_c2r.push(move per_v_c2r)
+        pkt_r2c.push(move per_v_r2c)
+    }
+
+    let n_hops = n_vers - 1u64
+    let block_up: Vec<Vec<u16>> = []
+    let block_down: Vec<Vec<u16>> = []
+    for _h in 0..n_hops {
+        let lu_u32 = mp_u32_le(mut p)
+        if p.failed || lu_u32 > 2000000u32 {
+            return .Err("beichen-via: invalid block hop length in `${label}`")
+        }
+        let lu = lu_u32.to_u64()
+        let up: Vec<u16> = Vec.with_capacity(lu)
+        for _i in 0..lu {
+            up.push(mp_u16_le(mut p))
+        }
+        if p.failed {
+            return .Err("beichen-via: `${label}` is truncated (block up)")
+        }
+        let ld_u32 = mp_u32_le(mut p)
+        if p.failed || ld_u32 > 2000000u32 {
+            return .Err("beichen-via: invalid block hop length in `${label}`")
+        }
+        let ld = ld_u32.to_u64()
+        let dn: Vec<u16> = Vec.with_capacity(ld)
+        for _i in 0..ld {
+            dn.push(mp_u16_le(mut p))
+        }
+        if p.failed {
+            return .Err("beichen-via: `${label}` is truncated (block down)")
+        }
+        block_up.push(move up)
+        block_down.push(move dn)
+    }
+
+    let n_regs_u32 = mp_u32_le(mut p)
+    if p.failed {
+        return .Err("beichen-via: `${label}` is truncated (registry count)")
+    }
+    let n_regs = n_regs_u32.to_u64()
+    if n_regs != REG_COUNT {
+        return .Err("beichen-via: registry count mismatch in `${label}`: got ${n_regs}, expected ${REG_COUNT}")
+    }
+    let reg_up: Vec<Vec<Vec<i16>>> = []
+    let reg_down: Vec<Vec<Vec<i16>>> = []
+    for _r in 0..n_regs {
+        let ups: Vec<Vec<i16>> = Vec.with_capacity(n_hops)
+        let dns: Vec<Vec<i16>> = Vec.with_capacity(n_hops)
+        for _h in 0..n_hops {
+            let lu_u32 = mp_u32_le(mut p)
+            if p.failed || lu_u32 > 2000000u32 {
+                return .Err("beichen-via: invalid registry hop length in `${label}`")
+            }
+            let lu = lu_u32.to_u64()
+            let u: Vec<i16> = Vec.with_capacity(lu)
+            for _i in 0..lu {
+                u.push(mp_i16_le(mut p))
+            }
+            if p.failed {
+                return .Err("beichen-via: `${label}` is truncated (registry up)")
+            }
+            let ld_u32 = mp_u32_le(mut p)
+            if p.failed || ld_u32 > 2000000u32 {
+                return .Err("beichen-via: invalid registry hop length in `${label}`")
+            }
+            let ld = ld_u32.to_u64()
+            let d: Vec<i16> = Vec.with_capacity(ld)
+            for _i in 0..ld {
+                d.push(mp_i16_le(mut p))
+            }
+            if p.failed {
+                return .Err("beichen-via: `${label}` is truncated (registry down)")
+            }
+            ups.push(move u)
+            dns.push(move d)
+        }
+        reg_up.push(move ups)
+        reg_down.push(move dns)
+    }
+
+    // Named registries: needed for DataComponentType names (component payload skipping).
+    let comp_names: Vec<Vec<str>> = []
+    for _v in 0..n_vers {
+        let empty: Vec<str> = []
+        comp_names.push(move empty)
+    }
+    if p.pos < p.bytes.len() {
+        let n_named_u32 = mp_u32_le(mut p)
+        if p.failed || n_named_u32 > 128u32 {
+            return .Err("beichen-via: invalid named registry count in `${label}`")
+        }
+        let n_named = n_named_u32.to_u64()
+        for _n in 0..n_named {
+            let rname = mp_str(mut p)
+            if p.failed {
+                return .Err("beichen-via: `${label}` is truncated (named registry)")
+            }
+            let kind = registry_kind_index(rname)
+            for v in 0..n_vers {
+                let cnt_u32 = mp_u32_le(mut p)
+                if p.failed || cnt_u32 > 200000u32 {
+                    return .Err("beichen-via: invalid named entry count in `${label}`")
+                }
+                let cnt = cnt_u32.to_u64()
+                if kind == REG_DATA_COMPONENT {
+                    let names: Vec<str> = Vec.with_capacity(cnt)
+                    for _i in 0..cnt {
+                        names.push(mp_str(mut p))
+                    }
+                    if p.failed {
+                        return .Err("beichen-via: `${label}` is truncated (named entries)")
+                    }
+                    comp_names[v] = move names
+                } else {
+                    for _i in 0..cnt {
+                        mp_skip_str(mut p)
+                    }
+                    if p.failed {
+                        return .Err("beichen-via: `${label}` is truncated (named entries)")
+                    }
+                }
+            }
+        }
+    }
+
+    // Backward-compatibility: a 16-version archive (1.20.1..=26.4) extends cleanly to
+    // 26.4.1 (slot 16) with identical tables and identity hop 15 <-> 16.
+    if n_vers == 16u64 {
+        for tbl in mut pkt_c2r {
+            let cloned = tbl[15u64].clone()
+            tbl.push(move cloned)
+        }
+        for tbl in mut pkt_r2c {
+            let cloned = tbl[15u64].clone()
+            tbl.push(move cloned)
+        }
+        let n_states: u64 = if block_down.len() > 14u64 { block_down[14u64].len() } else { 0u64 }
+        let ident_blocks: Vec<u16> = Vec.with_capacity(n_states)
+        for i in 0..n_states {
+            ident_blocks.push(i.to_u16())
+        }
+        block_up.push(ident_blocks.clone())
+        block_down.push(move ident_blocks)
+        for r in 0..reg_down.len() {
+            let n_ent: u64 = if reg_down[r].len() > 14u64 { reg_down[r][14u64].len() } else { 0u64 }
+            let ident_reg: Vec<i16> = Vec.with_capacity(n_ent)
+            for i in 0..n_ent {
+                ident_reg.push(i.to_i16())
+            }
+            reg_up[r].push(ident_reg.clone())
+            reg_down[r].push(move ident_reg)
+        }
+        if comp_names.len() > 15u64 {
+            let cloned = comp_names[15u64].clone()
+            comp_names.push(move cloned)
+        }
+        n_vers = 17u64
+    }
+
+    .Ok(ViaMappings {
+        n_vers: n_vers,
+        pkt_c2r: pkt_c2r,
+        pkt_r2c: pkt_r2c,
+        block_up: block_up,
+        block_down: block_down,
+        reg_up: reg_up,
+        reg_down: reg_down,
+        comp_names: comp_names,
+    })
+}
+
+priv fn via_file_exists(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn load_mappings_file(path: str) -> Result<ViaMappings, str> needs { std.sys.Fs } {
+    let raw_opt: Option<Vec<u8>> = try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(raw) = raw_opt else {
+        return .Err("load ${path}: failed to read file")
+    }
+    let opts = std.compress.deflate.Options {
+        max_out: 64u64 * 1024u64 * 1024u64,
+        max_blocks: std.compress.deflate.DEFAULT_MAX_BLOCKS,
+        size_hint: 0u64,
+    }
+    let inflated_res: Result<Vec<u8>, str> = try {
+        .Ok(std.compress.deflate.inflate_zlib(raw.view_of(), opts)?)
+    } catch {
+        err => .Err("load ${path}: failed to inflate zlib mappings: ${std.text.show(err)}"),
+    }
+    let inflated = match inflated_res {
+        .Ok(b) => b,
+        .Err(msg) => return .Err(msg),
+    }
+    match parse_mappings(inflated.view_of(), path) {
+        .Ok(parsed) => .Ok(parsed),
+        .Err(err) => .Err("load ${path}: ${err}"),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Mapping lookups
+// ---------------------------------------------------------------------------
+
+priv fn raw_to_canon(maps: ViaMappings, table: u64, slot: u64, raw_id: i32) -> Option<i64> {
+    if raw_id < 0i32 {
+        return .None
+    }
+    if table >= maps.pkt_r2c.len() {
+        return .None
+    }
+    let per_v = maps.pkt_r2c[table]
+    if slot >= per_v.len() {
+        return .None
+    }
+    let tbl = per_v[slot]
+    let idx = raw_id.to_u64()
+    if idx >= tbl.len() {
+        return .None
+    }
+    let c = tbl[idx]
+    if c < 0i16 {
+        return .None
+    }
+    .Some(c.to_i64())
+}
+
+priv fn canon_to_raw(maps: ViaMappings, table: u64, slot: u64, canon: i64) -> Option<i32> {
+    if canon < 0i64 {
+        return .None
+    }
+    if table >= maps.pkt_c2r.len() {
+        return .None
+    }
+    let per_v = maps.pkt_c2r[table]
+    if slot >= per_v.len() {
+        return .None
+    }
+    let tbl = per_v[slot]
+    let idx = canon.to_u64()
+    if idx >= tbl.len() {
+        return .None
+    }
+    let id = tbl[idx]
+    if id < 0i16 {
+        return .None
+    }
+    .Some(id.to_i32())
+}
+
+priv fn map_registry(maps: ViaMappings, kind: i32, src_slot: u64, dst_slot: u64, raw_id: i32) -> Option<i32> {
+    if raw_id < 0i32 || kind < 0i32 {
+        return .None
+    }
+    if src_slot == dst_slot {
+        return .Some(raw_id)
+    }
+    let ridx = kind.to_u64()
+    if ridx >= maps.reg_up.len() {
+        return .None
+    }
+    let cur: u64 = raw_id.to_u64()
+    let v = src_slot
+    if v < dst_slot {
+        while v < dst_slot {
+            let hops = maps.reg_up[ridx]
+            if v >= hops.len() {
+                return .None
+            }
+            let tbl = hops[v]
+            if cur >= tbl.len() {
+                return .None
+            }
+            let next = tbl[cur]
+            if next < 0i16 {
+                return .None
+            }
+            cur = next.to_u64()
+            v += 1u64
+        }
+    } else {
+        while v > dst_slot {
+            let h = v - 1u64
+            let hops = maps.reg_down[ridx]
+            if h >= hops.len() {
+                return .None
+            }
+            let tbl = hops[h]
+            if cur >= tbl.len() {
+                return .None
+            }
+            let next = tbl[cur]
+            if next < 0i16 {
+                return .None
+            }
+            cur = next.to_u64()
+            v -= 1u64
+        }
+    }
+    if cur > 2147483647u64 {
+        return .None
+    }
+    .Some(cur.to_i32())
+}
+
+priv fn block_state_count(maps: ViaMappings, slot: u64) -> u64 {
+    if slot < maps.block_up.len() {
+        return maps.block_up[slot].len()
+    }
+    if slot > 0u64 {
+        let h = slot - 1u64
+        if h < maps.block_down.len() {
+            return maps.block_down[h].len()
+        }
+    }
+    0u64
+}
+
+priv fn try_map_block_state(maps: ViaMappings, src_slot: u64, dst_slot: u64, state_id: i32) -> Option<i32> {
+    if state_id < 0i32 {
+        return .None
+    }
+    if src_slot == dst_slot {
+        let cnt = block_state_count(maps, src_slot)
+        if cnt > 0u64 && state_id.to_u64() >= cnt {
+            return .None
+        }
+        return .Some(state_id)
+    }
+    let cur: u64 = state_id.to_u64()
+    let v = src_slot
+    if v < dst_slot {
+        while v < dst_slot {
+            if v >= maps.block_up.len() {
+                return .None
+            }
+            let tbl = maps.block_up[v]
+            if cur >= tbl.len() {
+                return .None
+            }
+            cur = tbl[cur].to_u64()
+            v += 1u64
+        }
+    } else {
+        while v > dst_slot {
+            let h = v - 1u64
+            if h >= maps.block_down.len() {
+                return .None
+            }
+            let tbl = maps.block_down[h]
+            if cur >= tbl.len() {
+                return .None
+            }
+            cur = tbl[cur].to_u64()
+            v -= 1u64
+        }
+    }
+    if cur > 2147483647u64 {
+        return .None
+    }
+    .Some(cur.to_i32())
+}
+
+priv fn map_block_state_clamped(maps: ViaMappings, src_slot: u64, dst_slot: u64, state_id: i32) -> i32 {
+    if state_id < 0i32 {
+        return 0i32
+    }
+    if src_slot == dst_slot {
+        return state_id
+    }
+    let cur: u64 = state_id.to_u64()
+    let v = src_slot
+    while v < dst_slot {
+        if v >= maps.block_up.len() {
+            return 0i32
+        }
+        let tbl = maps.block_up[v]
+        cur = if cur < tbl.len() { tbl[cur].to_u64() } else { 0u64 }
+        v += 1u64
+    }
+    while v > dst_slot {
+        let h = v - 1u64
+        if h >= maps.block_down.len() {
+            return 0i32
+        }
+        let tbl = maps.block_down[h]
+        cur = if cur < tbl.len() { tbl[cur].to_u64() } else { 0u64 }
+        v -= 1u64
+    }
+    cur.to_i32()
+}
+
+priv fn component_name(maps: ViaMappings, slot: u64, cid: i32) -> str {
+    if cid < 0i32 {
+        return ""
+    }
+    if slot >= maps.comp_names.len() {
+        return ""
+    }
+    let names = maps.comp_names[slot]
+    let idx = cid.to_u64()
+    if idx >= names.len() {
+        return ""
+    }
+    names[idx].clone()
+}
+
+// ---------------------------------------------------------------------------
+// Wire primitives
+// ---------------------------------------------------------------------------
+
+priv fn wire_read_varint(bytes: [u8], pos: u64) -> Option<(i32, u64)> {
+    let i: u64 = 0u64
+    let result: u32 = 0u32
+    while i < 5u64 {
+        let p = pos + i
+        if p >= bytes.len() {
+            return .None
+        }
+        let b = bytes[p]
+        result = result | ((b & 127u8).to_u32() << (7u32 * i.to_u32()))
+        if (b & 128u8) == 0u8 {
+            return .Some((result.cast_signed(), pos + i + 1u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn wire_read_varlong(bytes: [u8], pos: u64) -> Option<(i64, u64)> {
+    let i: u64 = 0u64
+    let result: u64 = 0u64
+    while i < 10u64 {
+        let p = pos + i
+        if p >= bytes.len() {
+            return .None
+        }
+        let b = bytes[p]
+        result = result | ((b & 127u8).to_u64() << (7u64 * i))
+        if (b & 128u8) == 0u8 {
+            return .Some((result.cast_signed(), pos + i + 1u64))
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn wire_write_varint(mut out: std.bytes.Bytes, v: i32) {
+    let u = v.cast_unsigned()
+    while u >= 128u32 {
+        out.push_byte(((u & 127u32).to_u8()) | 128u8)
+        u = u >> 7u32
+    }
+    out.push_byte(u.to_u8())
+}
+
+priv fn wire_write_varlong(mut out: std.bytes.Bytes, v: i64) {
+    let u = v.cast_unsigned()
+    while u >= 128u64 {
+        out.push_byte(((u & 127u64).to_u8()) | 128u8)
+        u = u >> 7u64
+    }
+    out.push_byte(u.to_u8())
+}
+
+priv fn wire_read_i32_le(bytes: [u8], pos: u64) -> Option<(i32, u64)> {
+    if pos > bytes.len() || 4u64 > bytes.len() - pos {
+        return .None
+    }
+    let b0 = bytes[pos].to_u32()
+    let b1 = bytes[pos + 1u64].to_u32()
+    let b2 = bytes[pos + 2u64].to_u32()
+    let b3 = bytes[pos + 3u64].to_u32()
+    let v = b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)
+    .Some((v.cast_signed(), pos + 4u64))
+}
+
+priv fn bytes_copy_vec(data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(data.len())
+    b.push_bytes(data)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+// ---------------------------------------------------------------------------
+// Wire reader cursor
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+priv struct CReader {
+    bytes: [u8],
+    pos: u64,
+}
+
+priv fn cr_need(r: CReader, n: u64) -> bool {
+    r.pos <= r.bytes.len() && n <= r.bytes.len() - r.pos
+}
+
+priv fn cr_read_u8(mut r: CReader) -> Option<u8> {
+    if !cr_need(r, 1u64) {
+        return .None
+    }
+    let v = r.bytes[r.pos]
+    r.pos += 1u64
+    .Some(v)
+}
+
+priv fn cr_read_bool(mut r: CReader) -> Option<bool> {
+    let b = cr_read_u8(mut r)?
+    .Some(b != 0u8)
+}
+
+priv fn cr_write_bool(mut out: std.bytes.Bytes, v: bool) {
+    if v {
+        out.push_byte(1u8)
+    } else {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn cr_read_varint(mut r: CReader) -> Option<i32> {
+    let res = wire_read_varint(r.bytes, r.pos)
+    let .Some((v, next)) = res else {
+        return .None
+    }
+    r.pos = next
+    .Some(v)
+}
+
+priv fn cr_skip_varint(mut r: CReader) -> Option<i32> {
+    cr_read_varint(mut r)
+}
+
+priv fn cr_read_varlong(mut r: CReader) -> Option<i64> {
+    let res = wire_read_varlong(r.bytes, r.pos)
+    let .Some((v, next)) = res else {
+        return .None
+    }
+    r.pos = next
+    .Some(v)
+}
+
+priv fn cr_skip_bytes(mut r: CReader, n: u64) -> Option<()> {
+    if !cr_need(r, n) {
+        return .None
+    }
+    r.pos += n
+    .Some(())
+}
+
+priv fn cr_copy_bytes(mut r: CReader, n: u64, mut out: std.bytes.Bytes) -> Option<()> {
+    if !cr_need(r, n) {
+        return .None
+    }
+    let end = r.pos + n
+    out.push_bytes(r.bytes[r.pos..end])
+    r.pos = end
+    .Some(())
+}
+
+priv fn cr_copy_varint(mut r: CReader, mut out: std.bytes.Bytes) -> Option<()> {
+    let start = r.pos
+    let _v = cr_read_varint(mut r)?
+    out.push_bytes(r.bytes[start..r.pos])
+    .Some(())
+}
+
+priv fn cr_copy_str(mut r: CReader, mut out: std.bytes.Bytes) -> Option<()> {
+    let len = cr_read_varint(mut r)?
+    if len < 0i32 {
+        return .None
+    }
+    cr_copy_bytes(mut r, len.to_u64(), mut out)
+}
+
+priv fn cr_skip_str(mut r: CReader) -> Option<()> {
+    let len = cr_read_varint(mut r)?
+    if len < 0i32 {
+        return .None
+    }
+    cr_skip_bytes(mut r, len.to_u64())
+}
+
+// ---------------------------------------------------------------------------
+// Network NBT skipping (nameless for >= 1.20.3 / protocol 765)
+// ---------------------------------------------------------------------------
+
+priv fn cr_read_u16_be(mut r: CReader) -> Option<u16> {
+    let b0 = cr_read_u8(mut r)?
+    let b1 = cr_read_u8(mut r)?
+    .Some((b0.to_u16() << 8u16) | b1.to_u16())
+}
+
+priv fn cr_read_i32_be(mut r: CReader) -> Option<i32> {
+    let b0 = cr_read_u8(mut r)?
+    let b1 = cr_read_u8(mut r)?
+    let b2 = cr_read_u8(mut r)?
+    let b3 = cr_read_u8(mut r)?
+    let u = (b0.to_u32() << 24u32)
+        | (b1.to_u32() << 16u32)
+        | (b2.to_u32() << 8u32)
+        | b3.to_u32()
+    .Some(u.cast_signed())
+}
+
+priv fn cr_skip_nbt_payload(mut r: CReader, tag: u8, depth: u64) -> Option<()> {
+    if depth > 64u64 {
+        return .None
+    }
+    if tag == 1u8 {
+        cr_skip_bytes(mut r, 1u64)
+    } else if tag == 2u8 {
+        cr_skip_bytes(mut r, 2u64)
+    } else if tag == 3u8 {
+        cr_skip_bytes(mut r, 4u64)
+    } else if tag == 4u8 {
+        cr_skip_bytes(mut r, 8u64)
+    } else if tag == 5u8 {
+        cr_skip_bytes(mut r, 4u64)
+    } else if tag == 6u8 {
+        cr_skip_bytes(mut r, 8u64)
+    } else if tag == 7u8 {
+        let len = cr_read_i32_be(mut r)?
+        if len < 0i32 {
+            return .None
+        }
+        cr_skip_bytes(mut r, len.to_u64())
+    } else if tag == 8u8 {
+        let len = cr_read_u16_be(mut r)?
+        cr_skip_bytes(mut r, len.to_u64())
+    } else if tag == 9u8 {
+        let elem = cr_read_u8(mut r)?
+        let count = cr_read_i32_be(mut r)?
+        if count < 0i32 || count > 1000000i32 {
+            return .None
+        }
+        let i: u64 = 0u64
+        while i < count.to_u64() {
+            cr_skip_nbt_payload(mut r, elem, depth + 1u64)?
+            i += 1u64
+        }
+        .Some(())
+    } else if tag == 10u8 {
+        while true {
+            let inner = cr_read_u8(mut r)?
+            if inner == 0u8 {
+                break
+            }
+            let name_len = cr_read_u16_be(mut r)?
+            cr_skip_bytes(mut r, name_len.to_u64())?
+            cr_skip_nbt_payload(mut r, inner, depth + 1u64)?
+        }
+        .Some(())
+    } else if tag == 11u8 {
+        let len = cr_read_i32_be(mut r)?
+        if len < 0i32 {
+            return .None
+        }
+        cr_skip_bytes(mut r, len.to_u64() * 4u64)
+    } else if tag == 12u8 {
+        let len = cr_read_i32_be(mut r)?
+        if len < 0i32 {
+            return .None
+        }
+        cr_skip_bytes(mut r, len.to_u64() * 8u64)
+    } else {
+        .None
+    }
+}
+
+priv fn cr_skip_nbt(mut r: CReader, nameless: bool) -> Option<()> {
+    let tag = cr_read_u8(mut r)?
+    if tag == 0u8 {
+        return .Some(())
+    }
+    if !nameless {
+        let name_len = cr_read_u16_be(mut r)?
+        cr_skip_bytes(mut r, name_len.to_u64())?
+    }
+    cr_skip_nbt_payload(mut r, tag, 0u64)
+}
+
+priv fn cr_copy_nbt(mut r: CReader, mut out: std.bytes.Bytes, nameless: bool) -> Option<()> {
+    let start = r.pos
+    cr_skip_nbt(mut r, nameless)?
+    out.push_bytes(r.bytes[start..r.pos])
+    .Some(())
+}
+
+priv fn cr_copy_text_nbt(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64) -> Option<()> {
+    if src_slot >= 2u64 {
+        cr_copy_nbt(mut r, mut out, true)
+    } else {
+        cr_copy_str(mut r, mut out)
+    }
+}
+
+priv fn cr_copy_opt_text_nbt(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64) -> Option<()> {
+    let present = cr_read_bool(mut r)?
+    cr_write_bool(mut out, present)
+    if present {
+        cr_copy_text_nbt(mut r, mut out, src_slot)?
+    }
+    .Some(())
+}
+
+priv fn cr_copy_opt_nbt(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64) -> Option<()> {
+    let present = cr_read_bool(mut r)?
+    cr_write_bool(mut out, present)
+    if present {
+        cr_copy_nbt(mut r, mut out, src_slot >= 2u64)?
+    }
+    .Some(())
+}
+
+// ---------------------------------------------------------------------------
+// Registry/component helpers
+// ---------------------------------------------------------------------------
+
+priv fn cr_copy_sound_holder(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<()> {
+    let raw = cr_read_varint(mut r)?
+    if raw == 0i32 {
+        wire_write_varint(mut out, 0i32)
+        cr_copy_str(mut r, mut out)?
+        let has_range = cr_read_bool(mut r)?
+        cr_write_bool(mut out, has_range)
+        if has_range {
+            cr_copy_bytes(mut r, 4u64, mut out)?
+        }
+        return .Some(())
+    }
+    let id = raw - 1i32
+    match map_registry(maps, REG_SOUND_EVENT, src_slot, dst_slot, id) {
+        .Some(mapped) => {
+            if mapped < 0i32 || mapped == 2147483647i32 {
+                wire_write_varint(mut out, 0i32)
+                cr_write_inline_silent_sound(mut out)
+                return .Some(())
+            }
+            wire_write_varint(mut out, mapped + 1i32)
+            .Some(())
+        }
+        .None => {
+            wire_write_varint(mut out, 0i32)
+            cr_write_inline_silent_sound(mut out)
+            .Some(())
+        }
+    }
+}
+
+priv fn cr_write_inline_silent_sound(mut out: std.bytes.Bytes) {
+    let s = "minecraft:intentionally_empty"
+    wire_write_varint(mut out, s.len().to_i32())
+    out.push_str(s)
+    out.push_byte(0u8)
+}
+
+priv fn cr_copy_id_set(mut r: CReader, mut out: std.bytes.Bytes, kind: i32, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<()> {
+    let tag_or_len = cr_read_varint(mut r)?
+    if tag_or_len == 0i32 {
+        wire_write_varint(mut out, 0i32)
+        return cr_copy_str(mut r, mut out)
+    }
+    let count = tag_or_len - 1i32
+    if count < 0i32 || count > 65536i32 {
+        return .None
+    }
+    let mapped: Vec<i32> = Vec.with_capacity(count.to_u64())
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let id = cr_read_varint(mut r)?
+        if kind >= 0i32 {
+            if map_registry(maps, kind, src_slot, dst_slot, id) is .Some(m) {
+                mapped.push(m)
+            }
+        } else {
+            mapped.push(id)
+        }
+        i += 1u64
+    }
+    wire_write_varint(mut out, (mapped.len() + 1u64).to_i32())
+    for j in 0..mapped.len() {
+        wire_write_varint(mut out, mapped[j])
+    }
+    .Some(())
+}
+
+priv fn cr_copy_typed_entity_data(mut r: CReader, mut out: std.bytes.Bytes, kind: i32, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<()> {
+    if src_slot >= 10u64 && dst_slot >= 10u64 {
+        let id = cr_read_varint(mut r)?
+        let mapped = match map_registry(maps, kind, src_slot, dst_slot, id) {
+            .Some(m) => m,
+            .None => 0i32,
+        }
+        wire_write_varint(mut out, mapped)
+        cr_copy_nbt(mut r, mut out, src_slot >= 2u64)
+    } else if src_slot < 10u64 && dst_slot < 10u64 {
+        cr_copy_nbt(mut r, mut out, src_slot >= 2u64)
+    } else {
+        .None
+    }
+}
+
+priv fn cr_copy_potion_detail(mut r: CReader, mut out: std.bytes.Bytes, depth: u64) -> Option<()> {
+    if depth > 32u64 {
+        return .None
+    }
+    cr_copy_varint(mut r, mut out)?
+    cr_copy_varint(mut r, mut out)?
+    cr_copy_bytes(mut r, 3u64, mut out)?
+    let hidden = cr_read_bool(mut r)?
+    cr_write_bool(mut out, hidden)
+    if hidden {
+        cr_copy_potion_detail(mut r, mut out, depth + 1u64)?
+    }
+    .Some(())
+}
+
+priv fn cr_copy_potion_effect(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64, dst_slot: u64, maps: ViaMappings, depth: u64) -> Option<bool> {
+    if depth > 32u64 {
+        return .None
+    }
+    let eid = cr_read_varint(mut r)?
+    let mapped_opt = map_registry(maps, REG_MOB_EFFECT, src_slot, dst_slot, eid)
+    let sink = std.bytes.Bytes.with_capacity(32u64)
+    cr_copy_potion_detail(mut r, mut sink, depth)?
+    match mapped_opt {
+        .Some(mapped) => {
+            wire_write_varint(mut out, mapped)
+            out.push_bytes(sink.view_of())
+            .Some(true)
+        }
+        .None => .Some(false),
+    }
+}
+
+priv fn cr_copy_consume_effect(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64, dst_slot: u64, maps: ViaMappings, depth: u64) -> Option<()> {
+    if depth > 32u64 {
+        return .None
+    }
+    let ty = cr_read_varint(mut r)?
+    wire_write_varint(mut out, ty)
+    if ty == 0i32 {
+        let n = cr_read_varint(mut r)?
+        if n < 0i32 || n > 1024i32 {
+            return .None
+        }
+        let effs = std.bytes.Bytes.with_capacity(64u64)
+        let kept: u64 = 0u64
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            if cr_copy_potion_effect(mut r, mut effs, src_slot, dst_slot, maps, depth + 1u64)? {
+                kept += 1u64
+            }
+            i += 1u64
+        }
+        wire_write_varint(mut out, kept.to_i32())
+        out.push_bytes(effs.view_of())
+        cr_copy_bytes(mut r, 4u64, mut out)?
+    } else if ty == 1i32 {
+        cr_copy_id_set(mut r, mut out, REG_MOB_EFFECT, src_slot, dst_slot, maps)?
+    } else if ty == 2i32 {
+    } else if ty == 3i32 {
+        cr_copy_bytes(mut r, 4u64, mut out)?
+        if src_slot >= 14u64 {
+            let dp = cr_read_bool(mut r)?
+            if dst_slot >= 14u64 {
+                cr_write_bool(mut out, dp)
+            }
+        } else if dst_slot >= 14u64 {
+            cr_write_bool(mut out, true)
+        }
+    } else if ty == 4i32 {
+        cr_copy_sound_holder(mut r, mut out, src_slot, dst_slot, maps)?
+    } else {
+        return .None
+    }
+    .Some(())
+}
+
+priv fn cr_copy_resolvable_i32(mut r: CReader, mut out: std.bytes.Bytes) -> Option<()> {
+    let is_const = cr_read_bool(mut r)?
+    cr_write_bool(mut out, is_const)
+    if is_const {
+        cr_copy_bytes(mut r, 4u64, mut out)?
+    } else {
+        cr_copy_str(mut r, mut out)?
+    }
+    .Some(())
+}
+
+priv fn cr_copy_resolvable_f32(mut r: CReader, mut out: std.bytes.Bytes) -> Option<()> {
+    let is_const = cr_read_bool(mut r)?
+    cr_write_bool(mut out, is_const)
+    if is_const {
+        cr_copy_bytes(mut r, 4u64, mut out)?
+    } else {
+        cr_copy_str(mut r, mut out)?
+    }
+    .Some(())
+}
+
+priv fn cr_copy_firework_explosion(mut r: CReader, mut out: std.bytes.Bytes) -> Option<()> {
+    cr_copy_varint(mut r, mut out)?
+    let nc = cr_read_varint(mut r)?
+    if nc < 0i32 || nc > 65536i32 {
+        return .None
+    }
+    wire_write_varint(mut out, nc)
+    cr_copy_bytes(mut r, nc.to_u64() * 4u64, mut out)?
+    let nf = cr_read_varint(mut r)?
+    if nf < 0i32 || nf > 65536i32 {
+        return .None
+    }
+    wire_write_varint(mut out, nf)
+    cr_copy_bytes(mut r, nf.to_u64() * 4u64, mut out)?
+    cr_copy_bytes(mut r, 2u64, mut out)?
+    .Some(())
+}
+
+priv fn cr_copy_exact_component_matcher(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<()> {
+    let count = cr_read_varint(mut r)?
+    if count < 0i32 || count > 512i32 {
+        return .None
+    }
+    let kept_ids: Vec<i32> = Vec.with_capacity(count.to_u64())
+    let kept_vals: Vec<Vec<u8>> = Vec.with_capacity(count.to_u64())
+    let i: u64 = 0u64
+    while i < count.to_u64() {
+        let cid = cr_read_varint(mut r)?
+        let cname = component_name(maps, src_slot, cid)
+        if cname.is_empty() {
+            return .None
+        }
+        let short = strip_mc_prefix(cname)
+        let comp_opt = translate_component_value(short, mut r, src_slot, dst_slot, maps)
+        let .Some(comp) = comp_opt else {
+            return .None
+        }
+        if map_registry(maps, REG_DATA_COMPONENT, src_slot, dst_slot, cid) is .Some(mapped) {
+            kept_ids.push(mapped)
+            kept_vals.push(move comp)
+        }
+        i += 1u64
+    }
+    wire_write_varint(mut out, kept_ids.len().to_i32())
+    for j in 0..kept_ids.len() {
+        wire_write_varint(mut out, kept_ids[j])
+        out.push_bytes(kept_vals[j].view_of())
+    }
+    .Some(())
+}
+
+priv fn cr_copy_block_predicate(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<()> {
+    let hb = cr_read_bool(mut r)?
+    cr_write_bool(mut out, hb)
+    if hb {
+        cr_copy_id_set(mut r, mut out, REG_BLOCK, src_slot, dst_slot, maps)?
+    }
+    let hp = cr_read_bool(mut r)?
+    cr_write_bool(mut out, hp)
+    if hp {
+        let n = cr_read_varint(mut r)?
+        if n < 0i32 || n > 256i32 {
+            return .None
+        }
+        wire_write_varint(mut out, n)
+        let i: u64 = 0u64
+        while i < n.to_u64() {
+            cr_copy_str(mut r, mut out)?
+            let exact = cr_read_bool(mut r)?
+            cr_write_bool(mut out, exact)
+            if exact {
+                cr_copy_str(mut r, mut out)?
+            } else if src_slot >= 14u64 {
+                let has_min = cr_read_bool(mut r)?
+                cr_write_bool(mut out, has_min)
+                if has_min {
+                    cr_copy_str(mut r, mut out)?
+                }
+                let has_max = cr_read_bool(mut r)?
+                cr_write_bool(mut out, has_max)
+                if has_max {
+                    cr_copy_str(mut r, mut out)?
+                }
+            } else {
+                cr_copy_str(mut r, mut out)?
+                cr_copy_str(mut r, mut out)?
+            }
+            i += 1u64
+        }
+    }
+    cr_copy_opt_nbt(mut r, mut out, src_slot)?
+    if src_slot >= 7u64 {
+        cr_copy_exact_component_matcher(mut r, mut out, src_slot, dst_slot, maps)?
+        let np = cr_read_varint(mut r)?
+        if np < 0i32 || np > 512i32 {
+            return .None
+        }
+        wire_write_varint(mut out, np)
+        let j: u64 = 0u64
+        while j < np.to_u64() {
+            cr_copy_varint(mut r, mut out)?
+            j += 1u64
+        }
+    } else if dst_slot >= 7u64 {
+        wire_write_varint(mut out, 0i32)
+        wire_write_varint(mut out, 0i32)
+    }
+    .Some(())
+}
+
+priv fn cr_copy_template_stack(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<()> {
+    let item = cr_read_varint(mut r)?
+    let mapped = match map_registry(maps, REG_ITEM, src_slot, dst_slot, item) {
+        .Some(m) => m,
+        .None => 1i32,
+    }
+    wire_write_varint(mut out, mapped)
+    let count = cr_read_varint(mut r)?
+    let out_count = if count <= 0i32 { 1i32 } else { count }
+    wire_write_varint(mut out, out_count)
+    translate_patch_into(mut r, mut out, src_slot, dst_slot, maps)
+}
+
+priv fn cr_copy_slot_stack(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<()> {
+    let count = cr_read_varint(mut r)?
+    if count <= 0i32 {
+        wire_write_varint(mut out, 0i32)
+        return .Some(())
+    }
+    let item = cr_read_varint(mut r)?
+    let mapped = match map_registry(maps, REG_ITEM, src_slot, dst_slot, item) {
+        .Some(m) => m,
+        .None => 1i32,
+    }
+    wire_write_varint(mut out, count)
+    wire_write_varint(mut out, mapped)
+    translate_patch_into(mut r, mut out, src_slot, dst_slot, maps)
+}
+
+priv fn cr_copy_opt_template(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<()> {
+    let present = cr_read_bool(mut r)?
+    cr_write_bool(mut out, present)
+    if present {
+        cr_copy_template_stack(mut r, mut out, src_slot, dst_slot, maps)?
+    }
+    .Some(())
+}
+
+priv fn cr_copy_opt_slot(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<()> {
+    let present = cr_read_bool(mut r)?
+    cr_write_bool(mut out, present)
+    if present {
+        cr_copy_slot_stack(mut r, mut out, src_slot, dst_slot, maps)?
+    }
+    .Some(())
+}
+
+priv fn cr_copy_trim_material_holder(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64, dst_slot: u64) -> Option<()> {
+    let h = cr_read_varint(mut r)?
+    wire_write_varint(mut out, h)
+    if h == 0i32 {
+        if src_slot < 14u64 || dst_slot < 14u64 {
+            return .None
+        }
+        cr_copy_str(mut r, mut out)?
+        cr_copy_text_nbt(mut r, mut out, src_slot)?
+    }
+    .Some(())
+}
+
+priv fn cr_copy_trim_pattern_holder(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64) -> Option<()> {
+    let h = cr_read_varint(mut r)?
+    wire_write_varint(mut out, h)
+    if h == 0i32 {
+        cr_copy_str(mut r, mut out)?
+        if src_slot <= 6u64 {
+            cr_copy_varint(mut r, mut out)?
+        }
+        cr_copy_text_nbt(mut r, mut out, src_slot)?
+        cr_copy_bytes(mut r, 1u64, mut out)?
+    }
+    .Some(())
+}
+
+priv fn strip_mc_prefix(s: str) -> str {
+    if s.starts_with("minecraft:") {
+        s[10u64..s.len()].clone()
+    } else {
+        s.clone()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ItemStack slot / component patch translation
+// ---------------------------------------------------------------------------
+
+priv fn translate_patch_into(mut r: CReader, mut out: std.bytes.Bytes, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<()> {
+    let added_count = cr_read_varint(mut r)?
+    if added_count < 0i32 || added_count > 4096i32 {
+        return .None
+    }
+    let removed_count = cr_read_varint(mut r)?
+    if removed_count < 0i32 || removed_count > 4096i32 {
+        return .None
+    }
+    let added_buf = std.bytes.Bytes.with_capacity(64u64)
+    let removed_buf = std.bytes.Bytes.with_capacity(32u64)
+    let kept_added: u64 = 0u64
+    let kept_removed: u64 = 0u64
+    let i: u64 = 0u64
+    while i < added_count.to_u64() {
+        let cid = cr_read_varint(mut r)?
+        let mapped_opt = map_registry(maps, REG_DATA_COMPONENT, src_slot, dst_slot, cid)
+        let cname = component_name(maps, src_slot, cid)
+        if cname.is_empty() {
+            return .None
+        }
+        let short = strip_mc_prefix(cname)
+        let comp_opt = translate_component_value(short, mut r, src_slot, dst_slot, maps)
+        let .Some(comp_bytes) = comp_opt else {
+            return .None
+        }
+        if mapped_opt is .Some(mapped_cid) {
+            wire_write_varint(mut added_buf, mapped_cid)
+            added_buf.push_bytes(comp_bytes.view_of())
+            kept_added += 1u64
+        }
+        i += 1u64
+    }
+    let j: u64 = 0u64
+    while j < removed_count.to_u64() {
+        let cid = cr_read_varint(mut r)?
+        if map_registry(maps, REG_DATA_COMPONENT, src_slot, dst_slot, cid) is .Some(mapped_cid) {
+            wire_write_varint(mut removed_buf, mapped_cid)
+            kept_removed += 1u64
+        }
+        j += 1u64
+    }
+    wire_write_varint(mut out, kept_added.to_i32())
+    wire_write_varint(mut out, kept_removed.to_i32())
+    out.push_bytes(added_buf.view_of())
+    out.push_bytes(removed_buf.view_of())
+    .Some(())
+}
+
+priv fn translate_component_value(short: str, mut r: CReader, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.with_capacity(64u64)
+    match short {
+        "creative_slot_lock" | "glider" | "hide_tooltip" | "hide_additional_tooltip" | "waxed" | "fire_resistant" => {}
+        "unbreakable" => {
+            if src_slot <= 6u64 {
+                cr_copy_bytes(mut r, 1u64, mut out)?
+            }
+        }
+        "custom_name" | "item_name" => {
+            cr_copy_text_nbt(mut r, mut out, src_slot)?
+        }
+        "custom_data" | "intangible_projectile" | "debug_stick_state" | "bucket_entity_data" | "recipes" | "container_loot" | "dispense_behavior" | "map_decorations" | "lock" => {
+            cr_copy_nbt(mut r, mut out, src_slot >= 2u64)?
+        }
+        "entity_data" => {
+            cr_copy_typed_entity_data(mut r, mut out, REG_ENTITY_TYPE, src_slot, dst_slot, maps)?
+        }
+        "block_entity_data" => {
+            cr_copy_typed_entity_data(mut r, mut out, REG_BLOCK_ENTITY_TYPE, src_slot, dst_slot, maps)?
+        }
+        "max_stack_size" | "max_damage" | "damage" | "rarity" | "repair_cost" | "enchantable" | "map_id" | "map_post_processing" | "ominous_bottle_amplifier" | "additional_trade_cost" | "villager_food" | "base_color" | "dye" | "villager/variant" | "wolf/collar" | "fox/variant" | "salmon/size" | "parrot/variant" | "tropical_fish/pattern" | "tropical_fish/base_color" | "tropical_fish/pattern_color" | "mooshroom/variant" | "rabbit/variant" | "horse/variant" | "llama/variant" | "axolotl/variant" | "cat/collar" | "sheep/color" | "shulker/color" | "cushion/color" => {
+            cr_copy_varint(mut r, mut out)?
+        }
+        "wolf/variant" | "wolf/sound_variant" | "pig/variant" | "pig/sound_variant" | "cow/variant" | "cow/sound_variant" | "frog/variant" | "cat/variant" | "cat/sound_variant" | "chicken/sound_variant" | "provides_pottery_pattern" | "block_transformer" => {
+            cr_copy_varint(mut r, mut out)?
+        }
+        "chicken/variant" | "zombie_nautilus/variant" => {
+            if src_slot < 12u64 || dst_slot < 12u64 {
+                return .None
+            }
+            cr_copy_varint(mut r, mut out)?
+        }
+        "painting/variant" => {
+            let h = cr_read_varint(mut r)?
+            wire_write_varint(mut out, h)
+            if h == 0i32 {
+                cr_copy_varint(mut r, mut out)?
+                cr_copy_varint(mut r, mut out)?
+                cr_copy_str(mut r, mut out)?
+                cr_copy_opt_text_nbt(mut r, mut out, src_slot)?
+                cr_copy_opt_text_nbt(mut r, mut out, src_slot)?
+            }
+        }
+        "swing_animation" | "attack_animation" | "interact_animation" => {
+            cr_copy_varint(mut r, mut out)?
+            cr_copy_varint(mut r, mut out)?
+        }
+        "enchantment_glint_override" => {
+            cr_copy_bytes(mut r, 1u64, mut out)?
+        }
+        "potion_duration_scale" | "minimum_attack_charge" => {
+            cr_copy_bytes(mut r, 4u64, mut out)?
+        }
+        "map_color" => {
+            cr_copy_bytes(mut r, 4u64, mut out)?
+        }
+        "dyed_color" => {
+            cr_copy_bytes(mut r, 4u64, mut out)?
+            if src_slot <= 6u64 {
+                cr_copy_bytes(mut r, 1u64, mut out)?
+            }
+        }
+        "item_model" | "tooltip_style" | "note_block_sound" => {
+            cr_copy_str(mut r, mut out)?
+        }
+        "damage_resistant" | "provides_banner_patterns" => {
+            if src_slot >= 12u64 && dst_slot >= 12u64 {
+                cr_copy_id_set(mut r, mut out, -1i32, src_slot, dst_slot, maps)?
+            } else {
+                cr_copy_str(mut r, mut out)?
+            }
+        }
+        "lore" => {
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                cr_copy_text_nbt(mut r, mut out, src_slot)?
+                i += 1u64
+            }
+        }
+        "enchantments" | "stored_enchantments" => {
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                cr_copy_varint(mut r, mut out)?
+                cr_copy_varint(mut r, mut out)?
+                i += 1u64
+            }
+            if src_slot <= 6u64 {
+                cr_copy_bytes(mut r, 1u64, mut out)?
+            }
+        }
+        "can_place_on" | "can_break" => {
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                cr_copy_block_predicate(mut r, mut out, src_slot, dst_slot, maps)?
+                i += 1u64
+            }
+            if src_slot <= 6u64 {
+                cr_copy_bytes(mut r, 1u64, mut out)?
+            }
+        }
+        "attribute_modifiers" => {
+            let start = r.pos
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 4096i32 {
+                return .None
+            }
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                let _ = cr_skip_varint(mut r)?
+                if src_slot == 3u64 {
+                    cr_skip_bytes(mut r, 16u64)?
+                }
+                cr_skip_str(mut r)?
+                cr_skip_bytes(mut r, 8u64)?
+                let _ = cr_skip_varint(mut r)?
+                let _ = cr_skip_varint(mut r)?
+                if src_slot >= 8u64 {
+                    let dt = cr_skip_varint(mut r)?
+                    if dt == 2i32 {
+                        let dummy = std.bytes.Bytes.with_capacity(0u64)
+                        cr_copy_text_nbt(mut r, mut dummy, src_slot)?
+                    }
+                }
+                i += 1u64
+            }
+            if src_slot <= 6u64 {
+                cr_skip_bytes(mut r, 1u64)?
+            }
+            out.push_bytes(r.bytes[start..r.pos])
+        }
+        "custom_model_data" => {
+            let start = r.pos
+            if src_slot >= 6u64 && dst_slot >= 6u64 {
+                let nf = cr_skip_varint(mut r)?
+                if nf < 0i32 || nf > 65536i32 {
+                    return .None
+                }
+                cr_skip_bytes(mut r, nf.to_u64() * 4u64)?
+                let nb = cr_skip_varint(mut r)?
+                if nb < 0i32 || nb > 65536i32 {
+                    return .None
+                }
+                cr_skip_bytes(mut r, nb.to_u64())?
+                let ns = cr_skip_varint(mut r)?
+                if ns < 0i32 || ns > 65536i32 {
+                    return .None
+                }
+                let i: u64 = 0u64
+                while i < ns.to_u64() {
+                    cr_skip_str(mut r)?
+                    i += 1u64
+                }
+                let nc = cr_skip_varint(mut r)?
+                if nc < 0i32 || nc > 65536i32 {
+                    return .None
+                }
+                cr_skip_bytes(mut r, nc.to_u64() * 4u64)?
+            } else if src_slot <= 5u64 && dst_slot <= 5u64 {
+                let _ = cr_skip_varint(mut r)?
+            } else {
+                return .None
+            }
+            out.push_bytes(r.bytes[start..r.pos])
+        }
+        "tooltip_display" => {
+            let split_lines = if src_slot >= 15u64 { cr_read_bool(mut r)? } else { true }
+            let hide = cr_read_bool(mut r)?
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 512i32 {
+                return .None
+            }
+            let kept: Vec<i32> = Vec.with_capacity(n.to_u64())
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                let cid = cr_read_varint(mut r)?
+                if map_registry(maps, REG_DATA_COMPONENT, src_slot, dst_slot, cid) is .Some(m) {
+                    kept.push(m)
+                }
+                i += 1u64
+            }
+            if dst_slot >= 15u64 {
+                cr_write_bool(mut out, split_lines)
+            }
+            cr_write_bool(mut out, hide)
+            wire_write_varint(mut out, kept.len().to_i32())
+            let j: u64 = 0u64
+            while j < kept.len() {
+                wire_write_varint(mut out, kept[j])
+                j += 1u64
+            }
+        }
+        "food" => {
+            if src_slot < 5u64 || dst_slot < 5u64 {
+                return .None
+            }
+            cr_copy_varint(mut r, mut out)?
+            cr_copy_bytes(mut r, 5u64, mut out)?
+        }
+        "consumable" => {
+            cr_copy_bytes(mut r, 4u64, mut out)?
+            cr_copy_varint(mut r, mut out)?
+            cr_copy_sound_holder(mut r, mut out, src_slot, dst_slot, maps)?
+            let show = cr_read_bool(mut r)?
+            cr_write_bool(mut out, show)
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                cr_copy_consume_effect(mut r, mut out, src_slot, dst_slot, maps, 0u64)?
+                i += 1u64
+            }
+        }
+        "use_remainder" => {
+            if src_slot >= 12u64 && dst_slot >= 12u64 {
+                cr_copy_template_stack(mut r, mut out, src_slot, dst_slot, maps)?
+            } else if src_slot < 12u64 && dst_slot < 12u64 {
+                cr_copy_slot_stack(mut r, mut out, src_slot, dst_slot, maps)?
+            } else {
+                return .None
+            }
+        }
+        "use_cooldown" => {
+            cr_copy_bytes(mut r, 4u64, mut out)?
+            let has = cr_read_bool(mut r)?
+            cr_write_bool(mut out, has)
+            if has {
+                cr_copy_str(mut r, mut out)?
+            }
+        }
+        "tool" => {
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 1024i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                cr_copy_id_set(mut r, mut out, REG_BLOCK, src_slot, dst_slot, maps)?
+                let hs = cr_read_bool(mut r)?
+                cr_write_bool(mut out, hs)
+                if hs {
+                    cr_copy_bytes(mut r, 4u64, mut out)?
+                }
+                let hc = cr_read_bool(mut r)?
+                cr_write_bool(mut out, hc)
+                if hc {
+                    cr_copy_bytes(mut r, 1u64, mut out)?
+                }
+                i += 1u64
+            }
+            cr_copy_bytes(mut r, 4u64, mut out)?
+            cr_copy_varint(mut r, mut out)?
+            if src_slot >= 7u64 {
+                let cc = cr_read_bool(mut r)?
+                if dst_slot >= 7u64 {
+                    cr_write_bool(mut out, cc)
+                }
+            }
+        }
+        "weapon" => {
+            cr_copy_varint(mut r, mut out)?
+            cr_copy_bytes(mut r, 4u64, mut out)?
+        }
+        "use_effects" => {
+            cr_copy_bytes(mut r, 6u64, mut out)?
+        }
+        "attack_range" => {
+            cr_copy_bytes(mut r, 24u64, mut out)?
+        }
+        "equippable" => {
+            cr_copy_varint(mut r, mut out)?
+            cr_copy_sound_holder(mut r, mut out, src_slot, dst_slot, maps)?
+            let hm = cr_read_bool(mut r)?
+            cr_write_bool(mut out, hm)
+            if hm {
+                cr_copy_str(mut r, mut out)?
+            }
+            let hc = cr_read_bool(mut r)?
+            cr_write_bool(mut out, hc)
+            if hc {
+                cr_copy_str(mut r, mut out)?
+            }
+            let ha = cr_read_bool(mut r)?
+            cr_write_bool(mut out, ha)
+            if ha {
+                cr_copy_id_set(mut r, mut out, REG_ENTITY_TYPE, src_slot, dst_slot, maps)?
+            }
+            cr_copy_bytes(mut r, 3u64, mut out)?
+            if src_slot >= 7u64 {
+                let eoi = cr_read_bool(mut r)?
+                if dst_slot >= 7u64 {
+                    cr_write_bool(mut out, eoi)
+                }
+            }
+            if src_slot >= 8u64 {
+                let shearable = cr_read_bool(mut r)?
+                let shear_sound = std.bytes.Bytes.with_capacity(16u64)
+                cr_copy_sound_holder(mut r, mut shear_sound, src_slot, dst_slot, maps)?
+                if dst_slot >= 8u64 {
+                    cr_write_bool(mut out, shearable)
+                    out.push_bytes(shear_sound.view_of())
+                }
+            }
+        }
+        "repairable" => {
+            cr_copy_id_set(mut r, mut out, REG_ITEM, src_slot, dst_slot, maps)?
+        }
+        "death_protection" => {
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                cr_copy_consume_effect(mut r, mut out, src_slot, dst_slot, maps, 0u64)?
+                i += 1u64
+            }
+        }
+        "blocks_attacks" => {
+            cr_copy_bytes(mut r, 4u64, mut out)?
+            cr_copy_bytes(mut r, 4u64, mut out)?
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                cr_copy_bytes(mut r, 4u64, mut out)?
+                let ht = cr_read_bool(mut r)?
+                cr_write_bool(mut out, ht)
+                if ht {
+                    cr_copy_id_set(mut r, mut out, -1i32, src_slot, dst_slot, maps)?
+                }
+                cr_copy_bytes(mut r, 8u64, mut out)?
+                i += 1u64
+            }
+            cr_copy_bytes(mut r, 4u64, mut out)?
+            cr_copy_bytes(mut r, 8u64, mut out)?
+            let hb = cr_read_bool(mut r)?
+            cr_write_bool(mut out, hb)
+            if hb {
+                cr_copy_id_set(mut r, mut out, -1i32, src_slot, dst_slot, maps)?
+            }
+            let k: u64 = 0u64
+            while k < 2u64 {
+                let hs = cr_read_bool(mut r)?
+                cr_write_bool(mut out, hs)
+                if hs {
+                    cr_copy_sound_holder(mut r, mut out, src_slot, dst_slot, maps)?
+                }
+                k += 1u64
+            }
+        }
+        "piercing_weapon" => {
+            cr_copy_bytes(mut r, 2u64, mut out)?
+            let i: u64 = 0u64
+            while i < 2u64 {
+                let hs = cr_read_bool(mut r)?
+                cr_write_bool(mut out, hs)
+                if hs {
+                    cr_copy_sound_holder(mut r, mut out, src_slot, dst_slot, maps)?
+                }
+                i += 1u64
+            }
+        }
+        "kinetic_weapon" => {
+            cr_copy_varint(mut r, mut out)?
+            cr_copy_varint(mut r, mut out)?
+            let i: u64 = 0u64
+            while i < 3u64 {
+                let hc = cr_read_bool(mut r)?
+                cr_write_bool(mut out, hc)
+                if hc {
+                    cr_copy_varint(mut r, mut out)?
+                    cr_copy_bytes(mut r, 8u64, mut out)?
+                }
+                i += 1u64
+            }
+            cr_copy_bytes(mut r, 8u64, mut out)?
+            let k: u64 = 0u64
+            while k < 2u64 {
+                let hs = cr_read_bool(mut r)?
+                cr_write_bool(mut out, hs)
+                if hs {
+                    cr_copy_sound_holder(mut r, mut out, src_slot, dst_slot, maps)?
+                }
+                k += 1u64
+            }
+        }
+        "damage_type" => {
+            if src_slot < 12u64 || dst_slot < 12u64 {
+                return .None
+            }
+            cr_copy_varint(mut r, mut out)?
+        }
+        "charged_projectiles" | "bundle_contents" => {
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                if src_slot >= 12u64 && dst_slot >= 12u64 {
+                    cr_copy_template_stack(mut r, mut out, src_slot, dst_slot, maps)?
+                } else if src_slot < 12u64 && dst_slot < 12u64 {
+                    cr_copy_slot_stack(mut r, mut out, src_slot, dst_slot, maps)?
+                } else {
+                    return .None
+                }
+                i += 1u64
+            }
+        }
+        "container" => {
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                if src_slot >= 12u64 && dst_slot >= 12u64 {
+                    cr_copy_opt_template(mut r, mut out, src_slot, dst_slot, maps)?
+                } else if src_slot < 12u64 && dst_slot < 12u64 {
+                    cr_copy_opt_slot(mut r, mut out, src_slot, dst_slot, maps)?
+                } else {
+                    return .None
+                }
+                i += 1u64
+            }
+        }
+        "potion_contents" => {
+            let hp = cr_read_bool(mut r)?
+            cr_write_bool(mut out, hp)
+            if hp {
+                let pid = cr_read_varint(mut r)?
+                let mapped = match map_registry(maps, REG_POTION, src_slot, dst_slot, pid) {
+                    .Some(m) => m,
+                    .None => 0i32,
+                }
+                wire_write_varint(mut out, mapped)
+            }
+            let hc = cr_read_bool(mut r)?
+            cr_write_bool(mut out, hc)
+            if hc {
+                cr_copy_bytes(mut r, 4u64, mut out)?
+            }
+            let ne = cr_read_varint(mut r)?
+            if ne < 0i32 || ne > 1024i32 {
+                return .None
+            }
+            let effs = std.bytes.Bytes.with_capacity(64u64)
+            let kept: u64 = 0u64
+            let i: u64 = 0u64
+            while i < ne.to_u64() {
+                if cr_copy_potion_effect(mut r, mut effs, src_slot, dst_slot, maps, 0u64)? {
+                    kept += 1u64
+                }
+                i += 1u64
+            }
+            wire_write_varint(mut out, kept.to_i32())
+            out.push_bytes(effs.view_of())
+            if src_slot >= 5u64 {
+                let has_name = cr_read_bool(mut r)?
+                if dst_slot >= 5u64 {
+                    cr_write_bool(mut out, has_name)
+                    if has_name {
+                        cr_copy_str(mut r, mut out)?
+                    }
+                } else if has_name {
+                    cr_skip_str(mut r)?
+                }
+            } else if dst_slot >= 5u64 {
+                cr_write_bool(mut out, false)
+            }
+        }
+        "suspicious_stew_effects" => {
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            let kept_eff: Vec<i32> = Vec.with_capacity(n.to_u64())
+            let kept_dur: Vec<i32> = Vec.with_capacity(n.to_u64())
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                let eff = cr_read_varint(mut r)?
+                let dur = cr_read_varint(mut r)?
+                if map_registry(maps, REG_MOB_EFFECT, src_slot, dst_slot, eff) is .Some(m) {
+                    kept_eff.push(m)
+                    kept_dur.push(dur)
+                }
+                i += 1u64
+            }
+            wire_write_varint(mut out, kept_eff.len().to_i32())
+            let j: u64 = 0u64
+            while j < kept_eff.len() {
+                wire_write_varint(mut out, kept_eff[j])
+                wire_write_varint(mut out, kept_dur[j])
+                j += 1u64
+            }
+        }
+        "writable_book_content" => {
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                cr_copy_str(mut r, mut out)?
+                let hf = cr_read_bool(mut r)?
+                cr_write_bool(mut out, hf)
+                if hf {
+                    cr_copy_str(mut r, mut out)?
+                }
+                i += 1u64
+            }
+        }
+        "written_book_content" => {
+            cr_copy_str(mut r, mut out)?
+            let hft = cr_read_bool(mut r)?
+            cr_write_bool(mut out, hft)
+            if hft {
+                cr_copy_str(mut r, mut out)?
+            }
+            cr_copy_str(mut r, mut out)?
+            cr_copy_varint(mut r, mut out)?
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                cr_copy_text_nbt(mut r, mut out, src_slot)?
+                cr_copy_opt_text_nbt(mut r, mut out, src_slot)?
+                i += 1u64
+            }
+            let signed = cr_read_bool(mut r)?
+            cr_write_bool(mut out, signed)
+        }
+        "trim" => {
+            if src_slot < 14u64 || dst_slot < 14u64 {
+                return .None
+            }
+            cr_copy_trim_material_holder(mut r, mut out, src_slot, dst_slot)?
+            cr_copy_trim_pattern_holder(mut r, mut out, src_slot)?
+        }
+        "provides_trim_material" => {
+            cr_copy_trim_material_holder(mut r, mut out, src_slot, dst_slot)?
+        }
+        "instrument" => {
+            if src_slot < 12u64 || dst_slot < 12u64 {
+                return .None
+            }
+            let h = cr_read_varint(mut r)?
+            wire_write_varint(mut out, h)
+            if h == 0i32 {
+                cr_copy_sound_holder(mut r, mut out, src_slot, dst_slot, maps)?
+                cr_copy_bytes(mut r, 4u64, mut out)?
+                cr_copy_bytes(mut r, 4u64, mut out)?
+                cr_copy_text_nbt(mut r, mut out, src_slot)?
+            }
+        }
+        "jukebox_playable" => {
+            if src_slot < 12u64 || dst_slot < 12u64 {
+                return .None
+            }
+            let h = cr_read_varint(mut r)?
+            wire_write_varint(mut out, h)
+            if h == 0i32 {
+                cr_copy_sound_holder(mut r, mut out, src_slot, dst_slot, maps)?
+                cr_copy_text_nbt(mut r, mut out, src_slot)?
+                cr_copy_bytes(mut r, 4u64, mut out)?
+                cr_copy_varint(mut r, mut out)?
+            }
+            if src_slot <= 6u64 {
+                let show = cr_read_bool(mut r)?
+                if dst_slot <= 6u64 {
+                    cr_write_bool(mut out, show)
+                }
+            }
+        }
+        "lodestone_tracker" => {
+            let hg = cr_read_bool(mut r)?
+            cr_write_bool(mut out, hg)
+            if hg {
+                cr_copy_str(mut r, mut out)?
+                cr_copy_bytes(mut r, 8u64, mut out)?
+            }
+            let tracked = cr_read_bool(mut r)?
+            cr_write_bool(mut out, tracked)
+        }
+        "firework_explosion" => {
+            cr_copy_firework_explosion(mut r, mut out)?
+        }
+        "fireworks" => {
+            cr_copy_varint(mut r, mut out)?
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                cr_copy_firework_explosion(mut r, mut out)?
+                i += 1u64
+            }
+        }
+        "banner_patterns" => {
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                let h = cr_read_varint(mut r)?
+                wire_write_varint(mut out, h)
+                if h == 0i32 {
+                    cr_copy_str(mut r, mut out)?
+                    cr_copy_str(mut r, mut out)?
+                }
+                cr_copy_varint(mut r, mut out)?
+                i += 1u64
+            }
+        }
+        "pot_decorations" => {
+            if src_slot >= 14u64 && dst_slot >= 14u64 {
+                let i: u64 = 0u64
+                while i < 4u64 {
+                    cr_copy_opt_template(mut r, mut out, src_slot, dst_slot, maps)?
+                    i += 1u64
+                }
+            } else if src_slot < 14u64 && dst_slot < 14u64 {
+                let n = cr_read_varint(mut r)?
+                if n < 0i32 || n > 64i32 {
+                    return .None
+                }
+                wire_write_varint(mut out, n)
+                let i: u64 = 0u64
+                while i < n.to_u64() {
+                    let iid = cr_read_varint(mut r)?
+                    let mapped = match map_registry(maps, REG_ITEM, src_slot, dst_slot, iid) {
+                        .Some(m) => m,
+                        .None => 1i32,
+                    }
+                    wire_write_varint(mut out, mapped)
+                    i += 1u64
+                }
+            } else {
+                return .None
+            }
+        }
+        "block_state" => {
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 1024i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                cr_copy_str(mut r, mut out)?
+                cr_copy_str(mut r, mut out)?
+                i += 1u64
+            }
+        }
+        "bees" => {
+            let n = cr_read_varint(mut r)?
+            if n < 0i32 || n > 256i32 {
+                return .None
+            }
+            wire_write_varint(mut out, n)
+            let i: u64 = 0u64
+            while i < n.to_u64() {
+                cr_copy_typed_entity_data(mut r, mut out, REG_ENTITY_TYPE, src_slot, dst_slot, maps)?
+                cr_copy_varint(mut r, mut out)?
+                cr_copy_varint(mut r, mut out)?
+                i += 1u64
+            }
+        }
+        "sulfur_cube_content" => {
+            if src_slot < 12u64 || dst_slot < 12u64 {
+                return .None
+            }
+            cr_copy_template_stack(mut r, mut out, src_slot, dst_slot, maps)?
+        }
+        "break_sound" => {
+            cr_copy_sound_holder(mut r, mut out, src_slot, dst_slot, maps)?
+        }
+        "mob_visibility" => {
+            cr_copy_id_set(mut r, mut out, REG_ENTITY_TYPE, src_slot, dst_slot, maps)?
+            cr_copy_bytes(mut r, 4u64, mut out)?
+        }
+        "sign_text_front" | "sign_text_back" => {
+            let i: u64 = 0u64
+            while i < 4u64 {
+                cr_copy_text_nbt(mut r, mut out, src_slot)?
+                i += 1u64
+            }
+            let has_filt = cr_read_bool(mut r)?
+            cr_write_bool(mut out, has_filt)
+            if has_filt {
+                let j: u64 = 0u64
+                while j < 4u64 {
+                    cr_copy_text_nbt(mut r, mut out, src_slot)?
+                    j += 1u64
+                }
+            }
+            cr_copy_varint(mut r, mut out)?
+            cr_copy_bytes(mut r, 1u64, mut out)?
+        }
+        "compostable" => {
+            cr_copy_resolvable_i32(mut r, mut out)?
+        }
+        "cooking_fuel" | "brewing_fuel" => {
+            cr_copy_resolvable_i32(mut r, mut out)?
+            cr_copy_resolvable_f32(mut r, mut out)?
+        }
+        _ => {
+            return .None
+        }
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+priv fn slot_translate_at(bytes: [u8], pos: u64, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<(Vec<u8>, u64)> {
+    let r = CReader { bytes: bytes, pos: pos }
+    let count = cr_read_varint(mut r)?
+    let out = std.bytes.Bytes.with_capacity((bytes.len() - pos) + 8u64)
+    if count <= 0i32 {
+        wire_write_varint(mut out, 0i32)
+        return .Some((std.bytes.Bytes.into_vec(move out), r.pos))
+    }
+    let item = cr_read_varint(mut r)?
+    let mapped_item = match map_registry(maps, REG_ITEM, src_slot, dst_slot, item) {
+        .Some(m) => m,
+        .None => 1i32,
+    }
+    wire_write_varint(mut out, count)
+    wire_write_varint(mut out, mapped_item)
+    translate_patch_into(mut r, mut out, src_slot, dst_slot, maps)?
+    .Some((std.bytes.Bytes.into_vec(move out), r.pos))
+}
+
+priv fn stack_translate_bytes(bytes: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Option<Vec<u8>> {
+    let count_res = wire_read_varint(bytes, 0u64)
+    let .Some((count, _next)) = count_res else {
+        return .None
+    }
+    if count <= 0i32 {
+        return .None
+    }
+    let res = slot_translate_at(bytes, 0u64, src_slot, dst_slot, maps)
+    let .Some((out, end)) = res else {
+        return .None
+    }
+    if end != bytes.len() {
+        return .None
+    }
+    .Some(out)
+}
+
+// ---------------------------------------------------------------------------
+// S2C Play payload translation
+// ---------------------------------------------------------------------------
+
+priv fn translate_block_update_body(body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    if body.len() < 8u64 {
+        return .Err("truncated BlockUpdate position")
+    }
+    let st_res = wire_read_varint(body, 8u64)
+    let .Some((st, next)) = st_res else {
+        return .Err("truncated BlockUpdate block_state")
+    }
+    let mapped = map_block_state_clamped(maps, src_slot, dst_slot, st)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    out.push_bytes(body[0u64..8u64])
+    wire_write_varint(mut out, mapped)
+    if next < body.len() {
+        out.push_bytes(body[next..body.len()])
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn translate_section_blocks_update_body(body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    if body.len() < 8u64 {
+        return .Err("truncated SectionBlocksUpdate position")
+    }
+    let n_res = wire_read_varint(body, 8u64)
+    let .Some((n, pos)) = n_res else {
+        return .Err("truncated SectionBlocksUpdate count")
+    }
+    if n < 0i32 || n > 4096i32 {
+        return .Err("invalid SectionBlocksUpdate count")
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    out.push_bytes(body[0u64..8u64])
+    wire_write_varint(mut out, n)
+    let i: u64 = 0u64
+    while i < n.to_u64() {
+        let p_res = wire_read_varlong(body, pos)
+        let .Some((packed, next)) = p_res else {
+            return .Err("truncated SectionBlocksUpdate entry")
+        }
+        pos = next
+        let local = packed & 4095i64
+        let state = (packed >> 12i64).to_i32()
+        let mapped = map_block_state_clamped(maps, src_slot, dst_slot, state)
+        let new_packed = (mapped.to_i64() << 12i64) | local
+        wire_write_varlong(mut out, new_packed)
+        i += 1u64
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn translate_level_event_body(body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    if body.len() < 17u64 {
+        return .Err("truncated LevelEvent")
+    }
+    let ev_res = wire_read_i32_le(body, 0u64)
+    let .Some((event, _)) = ev_res else {
+        return .Err("truncated LevelEvent event")
+    }
+    if event != 2001i32 && event != 2008i32 {
+        return .Ok(.Some(bytes_copy_vec(body)))
+    }
+    let data_res = wire_read_i32_le(body, 12u64)
+    let .Some((data, _)) = data_res else {
+        return .Err("truncated LevelEvent data")
+    }
+    let mapped = map_block_state_clamped(maps, src_slot, dst_slot, data)
+    let out = std.bytes.Bytes.with_capacity(body.len() + 4u64)
+    out.push_u32_le(event.cast_unsigned())
+    out.push_bytes(body[4u64..12u64])
+    out.push_u32_le(mapped.cast_unsigned())
+    out.push_bytes(body[16u64..body.len()])
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn translate_block_event_body(body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    if body.len() < 10u64 {
+        return .Err("truncated BlockEvent")
+    }
+    let id_res = wire_read_varint(body, 10u64)
+    let .Some((block_id, next)) = id_res else {
+        return .Err("truncated BlockEvent block id")
+    }
+    let mapped_opt = map_registry(maps, REG_BLOCK, src_slot, dst_slot, block_id)
+    let .Some(mapped) = mapped_opt else {
+        return .Ok(.None)
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    out.push_bytes(body[0u64..10u64])
+    wire_write_varint(mut out, mapped)
+    if next < body.len() {
+        out.push_bytes(body[next..body.len()])
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn translate_block_entity_data_body(body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    if body.len() < 8u64 {
+        return .Err("truncated BlockEntityData")
+    }
+    let id_res = wire_read_varint(body, 8u64)
+    let .Some((be_type, next)) = id_res else {
+        return .Err("truncated BlockEntityData type")
+    }
+    let mapped_opt = map_registry(maps, REG_BLOCK_ENTITY_TYPE, src_slot, dst_slot, be_type)
+    let .Some(mapped) = mapped_opt else {
+        return .Ok(.None)
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    out.push_bytes(body[0u64..8u64])
+    wire_write_varint(mut out, mapped)
+    if next < body.len() {
+        out.push_bytes(body[next..body.len()])
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn translate_add_entity_body(body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    let eid_res = wire_read_varint(body, 0u64)
+    let .Some((_eid, after_eid)) = eid_res else {
+        return .Err("truncated AddEntity entity id")
+    }
+    if after_eid > body.len() || 16u64 > body.len() - after_eid {
+        return .Err("truncated AddEntity uuid")
+    }
+    let type_pos = after_eid + 16u64
+    let et_res = wire_read_varint(body, type_pos)
+    let .Some((et, next)) = et_res else {
+        return .Err("truncated AddEntity entity type")
+    }
+    let mapped_opt = map_registry(maps, REG_ENTITY_TYPE, src_slot, dst_slot, et)
+    let .Some(mapped) = mapped_opt else {
+        return .Ok(.None)
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    out.push_bytes(body[0u64..type_pos])
+    wire_write_varint(mut out, mapped)
+    if next < body.len() {
+        out.push_bytes(body[next..body.len()])
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn translate_open_screen_body(body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    let cid_res = wire_read_varint(body, 0u64)
+    let .Some((_cid, after_cid)) = cid_res else {
+        return .Err("truncated OpenScreen container id")
+    }
+    let menu_res = wire_read_varint(body, after_cid)
+    let .Some((menu, next)) = menu_res else {
+        return .Err("truncated OpenScreen menu type")
+    }
+    let mapped_opt = map_registry(maps, REG_MENU, src_slot, dst_slot, menu)
+    let .Some(mapped) = mapped_opt else {
+        return .Ok(.None)
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    out.push_bytes(body[0u64..after_cid])
+    wire_write_varint(mut out, mapped)
+    if next < body.len() {
+        out.push_bytes(body[next..body.len()])
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn translate_mob_effect_body(body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    let eid_res = wire_read_varint(body, 0u64)
+    let .Some((_eid, after_eid)) = eid_res else {
+        return .Err("truncated mob effect packet entity id")
+    }
+    let eff_res = wire_read_varint(body, after_eid)
+    let .Some((eff, next)) = eff_res else {
+        return .Err("truncated mob effect packet effect id")
+    }
+    let mapped_opt = map_registry(maps, REG_MOB_EFFECT, src_slot, dst_slot, eff)
+    let .Some(mapped) = mapped_opt else {
+        return .Ok(.None)
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 8u64)
+    out.push_bytes(body[0u64..after_eid])
+    wire_write_varint(mut out, mapped)
+    if next < body.len() {
+        out.push_bytes(body[next..body.len()])
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn translate_slot_tail_body(body: [u8], pos: u64, src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    let res = slot_translate_at(body, pos, src_slot, dst_slot, maps)
+    let .Some((slot_bytes, end)) = res else {
+        return .Err("invalid ItemStack slot")
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16u64)
+    out.push_bytes(body[0u64..pos])
+    out.push_bytes(slot_bytes.view_of())
+    if end < body.len() {
+        out.push_bytes(body[end..body.len()])
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn translate_set_player_inventory_body(body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    let slot_res = wire_read_varint(body, 0u64)
+    let .Some((_slot, after_slot)) = slot_res else {
+        return .Err("truncated SetPlayerInventory slot")
+    }
+    translate_slot_tail_body(body, after_slot, src_slot, dst_slot, maps)
+}
+
+priv fn translate_container_set_slot_body(body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    let cid_res = wire_read_varint(body, 0u64)
+    let .Some((_cid, after_cid)) = cid_res else {
+        return .Err("truncated ContainerSetSlot container id")
+    }
+    let st_res = wire_read_varint(body, after_cid)
+    let .Some((_state, after_state)) = st_res else {
+        return .Err("truncated ContainerSetSlot state id")
+    }
+    if after_state > body.len() || 2u64 > body.len() - after_state {
+        return .Err("truncated ContainerSetSlot slot index")
+    }
+    let slot_pos = after_state + 2u64
+    translate_slot_tail_body(body, slot_pos, src_slot, dst_slot, maps)
+}
+
+priv fn translate_container_set_content_body(body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    let cid_res = wire_read_varint(body, 0u64)
+    let .Some((_cid, after_cid)) = cid_res else {
+        return .Err("truncated ContainerSetContent container id")
+    }
+    let st_res = wire_read_varint(body, after_cid)
+    let .Some((_state, after_state)) = st_res else {
+        return .Err("truncated ContainerSetContent state id")
+    }
+    let n_res = wire_read_varint(body, after_state)
+    let .Some((n, pos)) = n_res else {
+        return .Err("truncated ContainerSetContent count")
+    }
+    if n < 0i32 || n > 4096i32 {
+        return .Err("invalid ContainerSetContent count")
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    out.push_bytes(body[0u64..after_state])
+    wire_write_varint(mut out, n)
+    let i: u64 = 0u64
+    while i < n.to_u64() {
+        let res = slot_translate_at(body, pos, src_slot, dst_slot, maps)
+        let .Some((slot_bytes, end)) = res else {
+            return .Err("invalid ContainerSetContent slot")
+        }
+        out.push_bytes(slot_bytes.view_of())
+        pos = end
+        i += 1u64
+    }
+    // carried item
+    let carried = slot_translate_at(body, pos, src_slot, dst_slot, maps)
+    let .Some((carried_bytes, end2)) = carried else {
+        return .Err("invalid ContainerSetContent carried item")
+    }
+    out.push_bytes(carried_bytes.view_of())
+    pos = end2
+    if pos < body.len() {
+        out.push_bytes(body[pos..body.len()])
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn translate_set_equipment_body(body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    let eid_res = wire_read_varint(body, 0u64)
+    let .Some((_eid, pos)) = eid_res else {
+        return .Err("truncated SetEquipment entity id")
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 32u64)
+    out.push_bytes(body[0u64..pos])
+    while true {
+        if pos >= body.len() {
+            return .Err("truncated SetEquipment slot byte")
+        }
+        let slot_byte = body[pos]
+        pos += 1u64
+        out.push_byte(slot_byte)
+        let res = slot_translate_at(body, pos, src_slot, dst_slot, maps)
+        let .Some((slot_bytes, end)) = res else {
+            return .Err("invalid SetEquipment slot")
+        }
+        out.push_bytes(slot_bytes.view_of())
+        pos = end
+        if (slot_byte & 128u8) == 0u8 {
+            break
+        }
+    }
+    if pos < body.len() {
+        out.push_bytes(body[pos..body.len()])
+    }
+    .Ok(.Some(std.bytes.Bytes.into_vec(move out)))
+}
+
+priv fn translate_s2c_payload(canon: i64, body: [u8], src_slot: u64, dst_slot: u64, maps: ViaMappings) -> Result<Option<Vec<u8>>, str> {
+    if canon == CANON_BLOCK_UPDATE {
+        return translate_block_update_body(body, src_slot, dst_slot, maps)
+    }
+    if canon == CANON_SECTION_BLOCKS_UPDATE {
+        return translate_section_blocks_update_body(body, src_slot, dst_slot, maps)
+    }
+    if canon == CANON_LEVEL_EVENT {
+        return translate_level_event_body(body, src_slot, dst_slot, maps)
+    }
+    if canon == CANON_BLOCK_EVENT {
+        return translate_block_event_body(body, src_slot, dst_slot, maps)
+    }
+    if canon == CANON_BLOCK_ENTITY_DATA {
+        return translate_block_entity_data_body(body, src_slot, dst_slot, maps)
+    }
+    if canon == CANON_ADD_ENTITY {
+        return translate_add_entity_body(body, src_slot, dst_slot, maps)
+    }
+    if canon == CANON_OPEN_SCREEN {
+        return translate_open_screen_body(body, src_slot, dst_slot, maps)
+    }
+    if canon == CANON_REMOVE_MOB_EFFECT || canon == CANON_UPDATE_MOB_EFFECT {
+        return translate_mob_effect_body(body, src_slot, dst_slot, maps)
+    }
+    if canon == CANON_CONTAINER_SET_SLOT {
+        return translate_container_set_slot_body(body, src_slot, dst_slot, maps)
+    }
+    if canon == CANON_CONTAINER_SET_CONTENT {
+        return translate_container_set_content_body(body, src_slot, dst_slot, maps)
+    }
+    if canon == CANON_SET_PLAYER_INVENTORY {
+        return translate_set_player_inventory_body(body, src_slot, dst_slot, maps)
+    }
+    if canon == CANON_SET_CURSOR_ITEM {
+        return translate_slot_tail_body(body, 0u64, src_slot, dst_slot, maps)
+    }
+    if canon == CANON_SET_EQUIPMENT {
+        return translate_set_equipment_body(body, src_slot, dst_slot, maps)
+    }
+    .Ok(.Some(bytes_copy_vec(body)))
+}
+
+// ---------------------------------------------------------------------------
+// JSON helpers and rewriter
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv enum JsonMode {
+    Noop
+    RequestStack
+    RequestSlots
+    RequestOpenGui
+    RequestTool
+    RequestResult
+    ResponseValues
+    ResponseValue
+    ResponseListEntities
+    ResponseGetEntity
+    ResponseEntityObj
+    EventBlockState
+    EventInventoryChanged
+    EventDrops
+    EventStack
+    EventClick
+    EventDrag
+    EventResult
+    EventPrepareCraft
+    EventCaught
+    OutcomeAll
+}
+
+priv fn j_skip_ws(bytes: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 {
+            i += 1u64
+        } else {
+            break
+        }
+    }
+    i
+}
+
+priv fn j_scan_string_end(bytes: [u8], pos: u64) -> Option<u64> {
+    if pos >= bytes.len() || bytes[pos] != 34u8 {
+        return .None
+    }
+    let i = pos + 1u64
+    while i < bytes.len() {
+        let c = bytes[i]
+        if c == 34u8 {
+            return .Some(i + 1u64)
+        }
+        if c == 92u8 {
+            i += 2u64
+        } else {
+            i += 1u64
+        }
+    }
+    .None
+}
+
+priv fn j_value_end(bytes: [u8], pos: u64, depth: u64) -> Option<u64> {
+    if depth > 128u64 || pos >= bytes.len() {
+        return .None
+    }
+    let c = bytes[pos]
+    if c == 34u8 {
+        return j_scan_string_end(bytes, pos)
+    }
+    if c == 123u8 {
+        let i = j_skip_ws(bytes, pos + 1u64)
+        if i < bytes.len() && bytes[i] == 125u8 {
+            return .Some(i + 1u64)
+        }
+        while i < bytes.len() {
+            let ke_opt = j_scan_string_end(bytes, i)
+            let .Some(ke) = ke_opt else {
+                return .None
+            }
+            i = j_skip_ws(bytes, ke)
+            if i >= bytes.len() || bytes[i] != 58u8 {
+                return .None
+            }
+            i = j_skip_ws(bytes, i + 1u64)
+            let ve_opt = j_value_end(bytes, i, depth + 1u64)
+            let .Some(ve) = ve_opt else {
+                return .None
+            }
+            i = j_skip_ws(bytes, ve)
+            if i >= bytes.len() {
+                return .None
+            }
+            if bytes[i] == 44u8 {
+                i = j_skip_ws(bytes, i + 1u64)
+                continue
+            }
+            if bytes[i] == 125u8 {
+                return .Some(i + 1u64)
+            }
+            return .None
+        }
+        return .None
+    }
+    if c == 91u8 {
+        let i = j_skip_ws(bytes, pos + 1u64)
+        if i < bytes.len() && bytes[i] == 93u8 {
+            return .Some(i + 1u64)
+        }
+        while i < bytes.len() {
+            let ve_opt = j_value_end(bytes, i, depth + 1u64)
+            let .Some(ve) = ve_opt else {
+                return .None
+            }
+            i = j_skip_ws(bytes, ve)
+            if i >= bytes.len() {
+                return .None
+            }
+            if bytes[i] == 44u8 {
+                i = j_skip_ws(bytes, i + 1u64)
+                continue
+            }
+            if bytes[i] == 93u8 {
+                return .Some(i + 1u64)
+            }
+            return .None
+        }
+        return .None
+    }
+    let i = pos
+    while i < bytes.len() {
+        let c2 = bytes[i]
+        if c2 == 32u8 || c2 == 9u8 || c2 == 10u8 || c2 == 13u8 || c2 == 44u8 || c2 == 93u8 || c2 == 125u8 {
+            break
+        }
+        i += 1u64
+    }
+    if i == pos {
+        return .None
+    }
+    .Some(i)
+}
+
+priv fn json_object_ok(bytes: [u8]) -> bool {
+    let start = j_skip_ws(bytes, 0u64)
+    if start >= bytes.len() || bytes[start] != 123u8 {
+        return false
+    }
+    let end_opt = j_value_end(bytes, start, 0u64)
+    let .Some(end) = end_opt else {
+        return false
+    }
+    j_skip_ws(bytes, end) == bytes.len()
+}
+
+priv fn j_decode_string(bytes: [u8], start: u64, end: u64) -> Option<str> {
+    if start >= end || end > bytes.len() {
+        return .None
+    }
+    let c = std.json.Cursor.new(bytes[start..end])
+    let s_opt: Option<str> = try {
+        .Some(c.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    s_opt
+}
+
+priv fn j_parse_u64(bytes: [u8], start: u64, end: u64) -> Option<u64> {
+    if start >= end || end > bytes.len() {
+        return .None
+    }
+    let c = std.json.Cursor.new(bytes[start..end])
+    let v_opt: Option<u64> = try {
+        .Some(c.as_u64()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    v_opt
+}
+
+priv fn json_get_str_field(bytes: [u8], key: str) -> Option<str> {
+    if !json_object_ok(bytes) {
+        return .None
+    }
+    let root = std.json.Cursor.new(bytes)
+    let f_opt: Option<std.json.Cursor> = try {
+        root.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(f) = f_opt else {
+        return .None
+    }
+    let s_opt: Option<str> = try {
+        .Some(f.as_str()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    s_opt
+}
+
+priv fn json_get_i64_field(bytes: [u8], key: str) -> Option<i64> {
+    if !json_object_ok(bytes) {
+        return .None
+    }
+    let root = std.json.Cursor.new(bytes)
+    let f_opt: Option<std.json.Cursor> = try {
+        root.get_field(key)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(f) = f_opt else {
+        return .None
+    }
+    let v_opt: Option<i64> = try {
+        .Some(f.as_i64()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    v_opt
+}
+
+priv fn json_get_nested_i64(bytes: [u8], outer: str, inner: str) -> Option<i64> {
+    if !json_object_ok(bytes) {
+        return .None
+    }
+    let root = std.json.Cursor.new(bytes)
+    let f1_opt: Option<std.json.Cursor> = try {
+        root.get_field(outer)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(f1) = f1_opt else {
+        return .None
+    }
+    let f2_opt: Option<std.json.Cursor> = try {
+        f1.get_field(inner)?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    let .Some(f2) = f2_opt else {
+        return .None
+    }
+    let v_opt: Option<i64> = try {
+        .Some(f2.as_i64()?)
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    v_opt
+}
+
+priv fn rewrite_string_token(bytes: [u8], start: u64, end: u64, paper_to_host: bool, mut v: ViaBridge, mut out: std.bytes.Bytes) -> bool {
+    if start >= end || end > bytes.len() || bytes[start] != 34u8 {
+        out.push_bytes(bytes[start..end])
+        return false
+    }
+    let s_opt = j_decode_string(bytes, start, end)
+    let .Some(s) = s_opt else {
+        out.push_bytes(bytes[start..end])
+        return false
+    }
+    if s.is_empty() {
+        out.push_bytes(bytes[start..end])
+        return false
+    }
+    let translated = if paper_to_host {
+        v.translate_stack_paper_to_host(s)
+    } else {
+        v.translate_stack_host_to_paper(s)
+    }
+    if translated == s {
+        out.push_bytes(bytes[start..end])
+        false
+    } else {
+        json_push_str(mut out, translated)
+        true
+    }
+}
+
+priv fn rewrite_string_array_value(bytes: [u8], start: u64, end: u64, paper_to_host: bool, mut v: ViaBridge, mut out: std.bytes.Bytes) -> Option<bool> {
+    if start >= end || end > bytes.len() || bytes[start] != 91u8 {
+        out.push_bytes(bytes[start..end])
+        return .Some(false)
+    }
+    let changed = false
+    out.push_byte(91u8)
+    let i = j_skip_ws(bytes, start + 1u64)
+    let first = true
+    while i < end - 1u64 {
+        if bytes[i] == 93u8 {
+            break
+        }
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        let ve_opt = j_value_end(bytes, i, 0u64)
+        let .Some(ve) = ve_opt else {
+            return .None
+        }
+        if ve > end {
+            return .None
+        }
+        if bytes[i] == 34u8 {
+            if rewrite_string_token(bytes, i, ve, paper_to_host, mut v, mut out) {
+                changed = true
+            }
+        } else {
+            out.push_bytes(bytes[i..ve])
+        }
+        i = j_skip_ws(bytes, ve)
+        if i < end - 1u64 && bytes[i] == 44u8 {
+            i = j_skip_ws(bytes, i + 1u64)
+        }
+    }
+    out.push_byte(93u8)
+    .Some(changed)
+}
+
+priv fn rewrite_object(bytes: [u8], start: u64, end: u64, mode: JsonMode, mut v: ViaBridge, mut out: std.bytes.Bytes) -> Option<bool> {
+    if start >= end || end > bytes.len() || bytes[start] != 123u8 || bytes[end - 1u64] != 125u8 {
+        if start < end && end <= bytes.len() {
+            out.push_bytes(bytes[start..end])
+        }
+        return .Some(false)
+    }
+    let changed = false
+    out.push_byte(123u8)
+    let i = j_skip_ws(bytes, start + 1u64)
+    let first = true
+    while i < end - 1u64 {
+        if bytes[i] == 125u8 {
+            break
+        }
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        let ke_opt = j_scan_string_end(bytes, i)
+        let .Some(ke) = ke_opt else {
+            return .None
+        }
+        if ke > end {
+            return .None
+        }
+        let key_opt = j_decode_string(bytes, i, ke)
+        let .Some(key) = key_opt else {
+            return .None
+        }
+        let j = j_skip_ws(bytes, ke)
+        if j >= end || bytes[j] != 58u8 {
+            return .None
+        }
+        j = j_skip_ws(bytes, j + 1u64)
+        let ve_opt = j_value_end(bytes, j, 0u64)
+        let .Some(ve) = ve_opt else {
+            return .None
+        }
+        if ve > end {
+            return .None
+        }
+        out.push_bytes(bytes[i..ke])
+        out.push_byte(58u8)
+        let handled = false
+        let vc = false
+
+        if !handled && mode == JsonMode.RequestStack && key == "stack_b64" {
+            handled = true
+            vc = rewrite_string_token(bytes, j, ve, true, mut v, mut out)
+        }
+        if !handled && mode == JsonMode.RequestSlots && key == "slots_b64" {
+            handled = true
+            let ch_opt = rewrite_string_array_value(bytes, j, ve, true, mut v, mut out)
+            let .Some(ch) = ch_opt else { return .None }
+            vc = ch
+        }
+        if !handled && mode == JsonMode.RequestOpenGui && key == "items" {
+            handled = true
+            let ch_opt = rewrite_object_array_value(bytes, j, ve, JsonMode.RequestStack, mut v, mut out)
+            let .Some(ch) = ch_opt else { return .None }
+            vc = ch
+        }
+        if !handled && mode == JsonMode.RequestTool && key == "tool_b64" {
+            handled = true
+            vc = rewrite_string_token(bytes, j, ve, true, mut v, mut out)
+        }
+        if !handled && mode == JsonMode.RequestResult && key == "result_b64" {
+            handled = true
+            vc = rewrite_string_token(bytes, j, ve, true, mut v, mut out)
+        }
+        if !handled && mode == JsonMode.ResponseValues && key == "values" {
+            handled = true
+            let ch_opt = rewrite_string_array_value(bytes, j, ve, false, mut v, mut out)
+            let .Some(ch) = ch_opt else { return .None }
+            vc = ch
+        }
+        if !handled && mode == JsonMode.ResponseValue && key == "value" {
+            handled = true
+            vc = rewrite_string_token(bytes, j, ve, false, mut v, mut out)
+        }
+        if !handled && mode == JsonMode.ResponseListEntities && key == "entities" {
+            handled = true
+            let ch_opt = rewrite_object_array_value(bytes, j, ve, JsonMode.ResponseEntityObj, mut v, mut out)
+            let .Some(ch) = ch_opt else { return .None }
+            vc = ch
+        }
+        if !handled && mode == JsonMode.ResponseGetEntity && key == "entity" {
+            handled = true
+            let ch_opt = rewrite_object_value(bytes, j, ve, JsonMode.ResponseEntityObj, mut v, mut out)
+            let .Some(ch) = ch_opt else { return .None }
+            vc = ch
+        }
+        if !handled && mode == JsonMode.ResponseEntityObj && key == "item_stack_b64" {
+            handled = true
+            vc = rewrite_string_token(bytes, j, ve, false, mut v, mut out)
+        }
+        if !handled && mode == JsonMode.EventBlockState && key == "state_id" {
+            handled = true
+            let ch_opt = rewrite_block_state_int_value(bytes, j, ve, mut v, mut out)
+            let .Some(ch) = ch_opt else { return .None }
+            vc = ch
+        }
+        if !handled && mode == JsonMode.EventInventoryChanged && key == "changes" {
+            handled = true
+            let ch_opt = rewrite_pair_array_value(bytes, j, ve, mut v, mut out)
+            let .Some(ch) = ch_opt else { return .None }
+            vc = ch
+        }
+        if !handled && mode == JsonMode.EventDrops && key == "drops_b64" {
+            handled = true
+            let ch_opt = rewrite_string_array_value(bytes, j, ve, false, mut v, mut out)
+            let .Some(ch) = ch_opt else { return .None }
+            vc = ch
+        }
+        if !handled && mode == JsonMode.EventStack && key == "stack_b64" {
+            handled = true
+            vc = rewrite_string_token(bytes, j, ve, false, mut v, mut out)
+        }
+        if !handled && mode == JsonMode.EventClick && (key == "current_b64" || key == "cursor_b64") {
+            handled = true
+            vc = rewrite_string_token(bytes, j, ve, false, mut v, mut out)
+        }
+        if !handled && mode == JsonMode.EventDrag && key == "old_cursor_b64" {
+            handled = true
+            vc = rewrite_string_token(bytes, j, ve, false, mut v, mut out)
+        }
+        if !handled && mode == JsonMode.EventDrag && key == "new_items" {
+            handled = true
+            let ch_opt = rewrite_pair_array_value(bytes, j, ve, mut v, mut out)
+            let .Some(ch) = ch_opt else { return .None }
+            vc = ch
+        }
+        if !handled && mode == JsonMode.EventResult && key == "result_b64" {
+            handled = true
+            vc = rewrite_string_token(bytes, j, ve, false, mut v, mut out)
+        }
+        if !handled && mode == JsonMode.EventPrepareCraft && key == "matrix_b64" {
+            handled = true
+            let ch_opt = rewrite_string_array_value(bytes, j, ve, false, mut v, mut out)
+            let .Some(ch) = ch_opt else { return .None }
+            vc = ch
+        }
+        if !handled && mode == JsonMode.EventPrepareCraft && key == "result_b64" {
+            handled = true
+            vc = rewrite_string_token(bytes, j, ve, false, mut v, mut out)
+        }
+        if !handled && mode == JsonMode.EventCaught && key == "caught_b64" {
+            handled = true
+            vc = rewrite_string_token(bytes, j, ve, false, mut v, mut out)
+        }
+        if !handled && mode == JsonMode.OutcomeAll && key == "drops_b64" {
+            handled = true
+            let ch_opt = rewrite_string_array_value(bytes, j, ve, true, mut v, mut out)
+            let .Some(ch) = ch_opt else { return .None }
+            vc = ch
+        }
+        if !handled && mode == JsonMode.OutcomeAll && (key == "stack_b64" || key == "current_b64" || key == "cursor_b64") {
+            handled = true
+            vc = rewrite_string_token(bytes, j, ve, true, mut v, mut out)
+        }
+
+        if !handled {
+            out.push_bytes(bytes[j..ve])
+        }
+        if vc {
+            changed = true
+        }
+        i = j_skip_ws(bytes, ve)
+        if i < end - 1u64 && bytes[i] == 44u8 {
+            i = j_skip_ws(bytes, i + 1u64)
+        }
+    }
+    out.push_byte(125u8)
+    .Some(changed)
+}
+
+priv fn rewrite_object_array_value(bytes: [u8], start: u64, end: u64, inner_mode: JsonMode, mut v: ViaBridge, mut out: std.bytes.Bytes) -> Option<bool> {
+    if start >= end || end > bytes.len() || bytes[start] != 91u8 {
+        out.push_bytes(bytes[start..end])
+        return .Some(false)
+    }
+    let changed = false
+    out.push_byte(91u8)
+    let i = j_skip_ws(bytes, start + 1u64)
+    let first = true
+    while i < end - 1u64 {
+        if bytes[i] == 93u8 {
+            break
+        }
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        let ve_opt = j_value_end(bytes, i, 0u64)
+        let .Some(ve) = ve_opt else {
+            return .None
+        }
+        if ve > end {
+            return .None
+        }
+        if bytes[i] == 123u8 {
+            let ch_opt = rewrite_object(bytes, i, ve, inner_mode, mut v, mut out)
+            let .Some(ch) = ch_opt else {
+                return .None
+            }
+            if ch {
+                changed = true
+            }
+        } else {
+            out.push_bytes(bytes[i..ve])
+        }
+        i = j_skip_ws(bytes, ve)
+        if i < end - 1u64 && bytes[i] == 44u8 {
+            i = j_skip_ws(bytes, i + 1u64)
+        }
+    }
+    out.push_byte(93u8)
+    .Some(changed)
+}
+
+priv fn rewrite_object_value(bytes: [u8], start: u64, end: u64, inner_mode: JsonMode, mut v: ViaBridge, mut out: std.bytes.Bytes) -> Option<bool> {
+    if start >= end || end > bytes.len() || bytes[start] != 123u8 {
+        out.push_bytes(bytes[start..end])
+        return .Some(false)
+    }
+    rewrite_object(bytes, start, end, inner_mode, mut v, mut out)
+}
+
+priv fn rewrite_pair_element(bytes: [u8], start: u64, end: u64, mut v: ViaBridge, mut out: std.bytes.Bytes) -> Option<bool> {
+    if start >= end || end > bytes.len() || bytes[start] != 91u8 {
+        out.push_bytes(bytes[start..end])
+        return .Some(false)
+    }
+    let changed = false
+    out.push_byte(91u8)
+    let i = j_skip_ws(bytes, start + 1u64)
+    let idx: u64 = 0u64
+    let first = true
+    while i < end - 1u64 {
+        if bytes[i] == 93u8 {
+            break
+        }
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        let ve_opt = j_value_end(bytes, i, 0u64)
+        let .Some(ve) = ve_opt else {
+            return .None
+        }
+        if ve > end {
+            return .None
+        }
+        if idx == 1u64 && bytes[i] == 34u8 {
+            if rewrite_string_token(bytes, i, ve, false, mut v, mut out) {
+                changed = true
+            }
+        } else {
+            out.push_bytes(bytes[i..ve])
+        }
+        idx += 1u64
+        i = j_skip_ws(bytes, ve)
+        if i < end - 1u64 && bytes[i] == 44u8 {
+            i = j_skip_ws(bytes, i + 1u64)
+        }
+    }
+    out.push_byte(93u8)
+    .Some(changed)
+}
+
+priv fn rewrite_pair_array_value(bytes: [u8], start: u64, end: u64, mut v: ViaBridge, mut out: std.bytes.Bytes) -> Option<bool> {
+    if start >= end || end > bytes.len() || bytes[start] != 91u8 {
+        out.push_bytes(bytes[start..end])
+        return .Some(false)
+    }
+    let changed = false
+    out.push_byte(91u8)
+    let i = j_skip_ws(bytes, start + 1u64)
+    let first = true
+    while i < end - 1u64 {
+        if bytes[i] == 93u8 {
+            break
+        }
+        if !first {
+            out.push_byte(44u8)
+        }
+        first = false
+        let ve_opt = j_value_end(bytes, i, 0u64)
+        let .Some(ve) = ve_opt else {
+            return .None
+        }
+        if ve > end {
+            return .None
+        }
+        if bytes[i] == 91u8 {
+            let ch_opt = rewrite_pair_element(bytes, i, ve, mut v, mut out)
+            let .Some(ch) = ch_opt else {
+                return .None
+            }
+            if ch {
+                changed = true
+            }
+        } else {
+            out.push_bytes(bytes[i..ve])
+        }
+        i = j_skip_ws(bytes, ve)
+        if i < end - 1u64 && bytes[i] == 44u8 {
+            i = j_skip_ws(bytes, i + 1u64)
+        }
+    }
+    out.push_byte(93u8)
+    .Some(changed)
+}
+
+priv fn rewrite_block_state_int_value(bytes: [u8], start: u64, end: u64, mut v: ViaBridge, mut out: std.bytes.Bytes) -> Option<bool> {
+    let parsed = j_parse_u64(bytes, start, end)
+    let .Some(sid) = parsed else {
+        out.push_bytes(bytes[start..end])
+        return .Some(false)
+    }
+    if sid > 4294967295u64 {
+        out.push_bytes(bytes[start..end])
+        return .Some(false)
+    }
+    let mapped_opt = v.map_block_state_host_to_paper(sid.to_u32())
+    if mapped_opt is .Some(mapped) {
+        if mapped.to_u64() != sid {
+            out.push_u64(mapped.to_u64())
+            return .Some(true)
+        }
+    }
+    out.push_bytes(bytes[start..end])
+    .Some(false)
+}
+
+priv fn rewrite_json_if_changed(bytes: [u8], mode: JsonMode, mut v: ViaBridge) -> Option<Vec<u8>> {
+    let start = j_skip_ws(bytes, 0u64)
+    if start >= bytes.len() || bytes[start] != 123u8 {
+        return .None
+    }
+    let end_opt = j_value_end(bytes, start, 0u64)
+    let .Some(end) = end_opt else {
+        return .None
+    }
+    if j_skip_ws(bytes, end) != bytes.len() {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(bytes.len() + 64u64)
+    let changed_opt = rewrite_object(bytes, start, end, mode, mut v, mut out)
+    let .Some(changed) = changed_opt else {
+        return .None
+    }
+    if changed {
+        .Some(std.bytes.Bytes.into_vec(move out))
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ViaBridge state
+// ---------------------------------------------------------------------------
+
+priv struct PlayerViaState {
+    player_entity_id: i32,
+    entity_types: Map<i32, str>,
+}
+
+pub struct ViaBridge {
+    paper_proto: i32,
+    host_proto: i32,
+    paper_slot: u64,
+    host_slot: u64,
+    mappings: ViaMappings,
+    per_player: Map<i32, PlayerViaState>,
+    broadcast: PlayerViaState,
+    lossy_tail_cache: Map<str, str>,
+}
+
+pub fn ViaBridge.init(
+    paper_protocol: i32,
+    host_protocol: i32,
+    explicit_mappings: Option<str>,
+    server_root: str,
+    native_dir: str,
+) -> Result<ViaBridge, str> needs { std.sys.Fs, std.sys.Env } {
+    let paper_ver_opt = ProtocolVersion.from_protocol(paper_protocol)
+    let .Some(paper_ver) = paper_ver_opt else {
+        return .Err("paper protocol ${paper_protocol} is not supported by beichen-via (763..=779)")
+    }
+    let host_ver_opt = ProtocolVersion.from_protocol(host_protocol)
+    let .Some(host_ver) = host_ver_opt else {
+        return .Err("host protocol ${host_protocol} is not supported by beichen-via (763..=779)")
+    }
+
+    let candidates: Vec<str> = []
+    if explicit_mappings is .Some(p) {
+        candidates.push(p.clone())
+    }
+    candidates.push(std.path.join(server_root, "vanilla-data/via/mappings.bin.zlib"))
+    candidates.push(std.path.join(native_dir, "via/mappings.bin.zlib"))
+    candidates.push(std.path.join(native_dir, "mappings.bin.zlib"))
+    if std.sys.Env.var("BEICHEN_VIA_MAPPINGS") is .Some(env_path) {
+        if !env_path.is_empty() {
+            candidates.push(env_path.clone())
+        }
+    }
+    if std.sys.Env.var("BEICHEN_DATA_DIR") is .Some(data_dir) {
+        if !data_dir.is_empty() {
+            candidates.push(std.path.join(data_dir, "via/mappings.bin.zlib"))
+        }
+    }
+    candidates.push("./vanilla-data/via/mappings.bin.zlib")
+
+    let loaded: Option<ViaMappings> = .None
+    let i: u64 = 0u64
+    while i < candidates.len() {
+        let path = candidates[i].clone()
+        if via_file_exists(path) {
+            let res = load_mappings_file(path)
+            let m = match res {
+                .Ok(m) => m,
+                .Err(err) => {
+                    return .Err(err)
+                }
+            }
+            loaded = .Some(move m)
+            break
+        }
+        i += 1u64
+    }
+    let .Some(mappings) = loaded else {
+        return .Err("beichen-via multi-version mappings required for cross-protocol Paper bridge")
+    }
+    if mappings.n_vers < 16u64 {
+        return .Err("beichen-via initialized without multi-version tables; provide vanilla-data/via/mappings.bin.zlib")
+    }
+    let empty_types: Map<i32, str> = Map.new()
+    let broadcast_state = PlayerViaState { player_entity_id: 0i32, entity_types: empty_types }
+    let per_player: Map<i32, PlayerViaState> = Map.new()
+    let lossy_cache: Map<str, str> = Map.new()
+    .Ok(ViaBridge {
+        paper_proto: paper_protocol,
+        host_proto: host_protocol,
+        paper_slot: paper_ver.idx(),
+        host_slot: host_ver.idx(),
+        mappings: mappings,
+        per_player: per_player,
+        broadcast: broadcast_state,
+        lossy_tail_cache: lossy_cache,
+    })
+}
+
+pub fn ViaBridge.is_passthrough(v: ViaBridge) -> bool {
+    v.paper_proto == v.host_proto
+}
+
+pub fn ViaBridge.paper_protocol(v: ViaBridge) -> i32 {
+    v.paper_proto
+}
+
+pub fn ViaBridge.host_protocol(v: ViaBridge) -> i32 {
+    v.host_proto
+}
+
+priv fn map_player_keys(m: Map<i32, PlayerViaState>) -> Vec<i32> {
+    let out: Vec<i32> = []
+    let kv = m.keys_view()
+    for i in 0..kv.len() {
+        out.push(kv[i])
+    }
+    out
+}
+
+pub fn ViaBridge.on_player_join(mut v: ViaBridge, eid: i32) {
+    let existing: Vec<i32> = map_player_keys(v.per_player)
+    if v.per_player.index_of_opt(eid) is .Some(idx) {
+        v.per_player.with_value_mut(idx) { mut st =>
+            st.player_entity_id = eid
+            st.entity_types.insert(eid, "minecraft:player")
+            for i in 0..existing.len() {
+                st.entity_types.insert(existing[i], "minecraft:player")
+            }
+        }
+    } else {
+        let types: Map<i32, str> = Map.new()
+        types.insert(eid, "minecraft:player")
+        for i in 0..existing.len() {
+            types.insert(existing[i], "minecraft:player")
+        }
+        let st = PlayerViaState { player_entity_id: eid, entity_types: types }
+        v.per_player.insert(eid, move st)
+    }
+    let keys: Vec<i32> = map_player_keys(v.per_player)
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k != eid {
+            if v.per_player.index_of_opt(k) is .Some(idx) {
+                v.per_player.with_value_mut(idx) { mut st =>
+                    st.entity_types.insert(eid, "minecraft:player")
+                }
+            }
+        }
+    }
+    v.broadcast.entity_types.insert(eid, "minecraft:player")
+}
+
+pub fn ViaBridge.on_player_quit(mut v: ViaBridge, eid: i32) {
+    let _ = v.per_player.remove(eid)
+    let keys: Vec<i32> = map_player_keys(v.per_player)
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if v.per_player.index_of_opt(k) is .Some(idx) {
+            v.per_player.with_value_mut(idx) { mut st =>
+                let _ = st.entity_types.remove(eid)
+            }
+        }
+    }
+    let _ = v.broadcast.entity_types.remove(eid)
+}
+
+pub fn ViaBridge.map_block_state_host_to_paper(v: ViaBridge, host_state_id: u32) -> Option<u32> {
+    if v.paper_proto == v.host_proto {
+        return .Some(host_state_id)
+    }
+    if host_state_id > 2147483647u32 {
+        return .None
+    }
+    let mapped_opt = try_map_block_state(v.mappings, v.host_slot, v.paper_slot, host_state_id.to_i32())
+    match mapped_opt {
+        .Some(m) => {
+            if m < 0i32 {
+                .None
+            } else {
+                .Some(m.to_u32())
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn ViaBridge.map_block_state_paper_to_host(v: ViaBridge, paper_state_id: u32) -> Option<u32> {
+    if v.paper_proto == v.host_proto {
+        return .Some(paper_state_id)
+    }
+    if paper_state_id > 2147483647u32 {
+        return .None
+    }
+    let mapped_opt = try_map_block_state(v.mappings, v.paper_slot, v.host_slot, paper_state_id.to_i32())
+    match mapped_opt {
+        .Some(m) => {
+            if m < 0i32 {
+                .None
+            } else {
+                .Some(m.to_u32())
+            }
+        }
+        .None => .None,
+    }
+}
+
+pub fn ViaBridge.translate_s2c_play(mut v: ViaBridge, eid: i32, packet_id: i32, body: [u8]) -> Result<Vec<(i32, Vec<u8>)>, str> {
+    let out: Vec<(i32, Vec<u8>)> = []
+    if v.paper_proto == v.host_proto || is_26_4_patch_pair(v.paper_proto, v.host_proto) {
+        out.push((packet_id, bytes_copy_vec(body)))
+        return .Ok(move out)
+    }
+    if v.per_player.index_of_opt(eid) is .None {
+        let existing: Vec<i32> = map_player_keys(v.per_player)
+        let types: Map<i32, str> = Map.new()
+        types.insert(eid, "minecraft:player")
+        for i in 0..existing.len() {
+            types.insert(existing[i], "minecraft:player")
+        }
+        let st = PlayerViaState { player_entity_id: eid, entity_types: types }
+        v.per_player.insert(eid, move st)
+    }
+    let canon_opt = raw_to_canon(v.mappings, TABLE_PLAY_S2C, v.paper_slot, packet_id)
+    let .Some(canon) = canon_opt else {
+        return .Ok(move out)
+    }
+    let dst_opt = canon_to_raw(v.mappings, TABLE_PLAY_S2C, v.host_slot, canon)
+    let .Some(dst_id) = dst_opt else {
+        return .Ok(move out)
+    }
+    let payload_res = translate_s2c_payload(canon, body, v.paper_slot, v.host_slot, v.mappings)
+    match payload_res {
+        .Ok(.Some(payload)) => {
+            out.push((dst_id, move payload))
+            .Ok(move out)
+        }
+        .Ok(.None) => .Ok(move out),
+        .Err(e) => {
+            let msg = "S2C play pkt id=${packet_id} (${v.paper_proto}->${v.host_proto}) for eid=${eid}: ${e}"
+            .Err(move msg)
+        }
+    }
+}
+
+pub fn ViaBridge.translate_s2c_play_broadcast(mut v: ViaBridge, packet_id: i32, body: [u8]) -> Result<Vec<(i32, Vec<u8>)>, str> {
+    let out: Vec<(i32, Vec<u8>)> = []
+    if v.paper_proto == v.host_proto || is_26_4_patch_pair(v.paper_proto, v.host_proto) {
+        out.push((packet_id, bytes_copy_vec(body)))
+        return .Ok(move out)
+    }
+    let canon_opt = raw_to_canon(v.mappings, TABLE_PLAY_S2C, v.paper_slot, packet_id)
+    let .Some(canon) = canon_opt else {
+        return .Ok(move out)
+    }
+    let dst_opt = canon_to_raw(v.mappings, TABLE_PLAY_S2C, v.host_slot, canon)
+    let .Some(dst_id) = dst_opt else {
+        return .Ok(move out)
+    }
+    let payload_res = translate_s2c_payload(canon, body, v.paper_slot, v.host_slot, v.mappings)
+    match payload_res {
+        .Ok(.Some(payload)) => {
+            out.push((dst_id, move payload))
+            .Ok(move out)
+        }
+        .Ok(.None) => .Ok(move out),
+        .Err(e) => {
+            let msg = "broadcast S2C play pkt id=${packet_id} (${v.paper_proto}->${v.host_proto}): ${e}"
+            .Err(move msg)
+        }
+    }
+}
+
+pub fn ViaBridge.translate_stack_paper_to_host(mut v: ViaBridge, b64: str) -> str {
+    if b64.is_empty() || v.paper_proto == v.host_proto {
+        return b64.clone()
+    }
+    let b64_bytes = std.bytes.of_str(b64)
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(b64_bytes.view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(bytes) = bytes_opt else {
+        return ""
+    }
+    if bytes.is_empty() {
+        return ""
+    }
+    let bytes_view = bytes.view_of()
+    let count_res = wire_read_varint(bytes_view, 0u64)
+    let .Some((count, after_count)) = count_res else {
+        return ""
+    }
+    if count <= 0i32 {
+        return ""
+    }
+    if after_count <= bytes_view.len() {
+        let tail = bytes_view[after_count..bytes_view.len()]
+        let tail_b64 = std.enc.base64_str(tail, std.enc.Base64.Standard)
+        if v.lossy_tail_cache.lookup(tail_b64) is .Some(orig_tail_b64) {
+            let orig_b64_bytes = std.bytes.of_str(orig_tail_b64)
+            let orig_opt: Option<Vec<u8>> = try {
+                .Some(std.enc.base64_decode_vec(orig_b64_bytes.view_of(), std.enc.Base64.Standard)?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if orig_opt is .Some(orig_tail) {
+                let restored = std.bytes.Bytes.with_capacity(5u64 + orig_tail.len())
+                wire_write_varint(mut restored, count)
+                restored.push_bytes(orig_tail.view_of())
+                return std.enc.base64_str(restored.view_of(), std.enc.Base64.Standard)
+            }
+        }
+    }
+    let translated_opt = stack_translate_bytes(bytes.view_of(), v.paper_slot, v.host_slot, v.mappings)
+    let .Some(translated) = translated_opt else {
+        return ""
+    }
+    std.enc.base64_str(translated.view_of(), std.enc.Base64.Standard)
+}
+
+pub fn ViaBridge.translate_stack_host_to_paper(mut v: ViaBridge, b64: str) -> str {
+    if b64.is_empty() || v.host_proto == v.paper_proto {
+        return b64.clone()
+    }
+    let b64_bytes = std.bytes.of_str(b64)
+    let bytes_opt: Option<Vec<u8>> = try {
+        .Some(std.enc.base64_decode_vec(b64_bytes.view_of(), std.enc.Base64.Standard)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+    let .Some(orig_bytes) = bytes_opt else {
+        return ""
+    }
+    if orig_bytes.is_empty() {
+        return ""
+    }
+    let translated_opt = stack_translate_bytes(orig_bytes.view_of(), v.host_slot, v.paper_slot, v.mappings)
+    let .Some(paper_bytes) = translated_opt else {
+        return ""
+    }
+    if v.host_slot > v.paper_slot {
+        let orig_view = orig_bytes.view_of()
+        let paper_view = paper_bytes.view_of()
+        let orig_split = split_slot_count_tail(orig_view)
+        let paper_split = split_slot_count_tail(paper_view)
+        if orig_split is .Some(orig_pair) {
+            if paper_split is .Some(paper_pair) {
+                let (orig_count, orig_tail_start) = orig_pair
+                let (paper_count, paper_tail_start) = paper_pair
+                if orig_count > 0i32 && paper_count > 0i32 {
+                    let probe_opt = stack_translate_bytes(paper_view, v.paper_slot, v.host_slot, v.mappings)
+                    let is_lossy = match probe_opt {
+                        .None => true,
+                        .Some(roundtripped) => roundtripped.view_of() != orig_view,
+                    }
+                    if is_lossy {
+                        let orig_tail = orig_view[orig_tail_start..orig_view.len()]
+                        let paper_tail = paper_view[paper_tail_start..paper_view.len()]
+                        let key = std.enc.base64_str(paper_tail, std.enc.Base64.Standard)
+                        let val = std.enc.base64_str(orig_tail, std.enc.Base64.Standard)
+                        if v.lossy_tail_cache.len() >= MAX_LOSSY_TAIL_CACHE && !v.lossy_tail_cache.contains(key) {
+                            v.lossy_tail_cache.clear()
+                        }
+                        v.lossy_tail_cache.insert(move key, move val)
+                    }
+                }
+            }
+        }
+    }
+    std.enc.base64_str(paper_bytes.view_of(), std.enc.Base64.Standard)
+}
+
+priv fn split_slot_count_tail(bytes: [u8]) -> Option<(i32, u64)> {
+    let res = wire_read_varint(bytes, 0u64)
+    let .Some((count, next)) = res else {
+        return .None
+    }
+    .Some((count, next))
+}
+
+pub fn ViaBridge.translate_host_request_json(mut v: ViaBridge, req_bytes: [u8]) -> (Vec<u8>, Option<str>) {
+    let op_opt = json_get_str_field(req_bytes, "op")
+    let .Some(op) = op_opt else {
+        return (bytes_copy_vec(req_bytes), .None)
+    }
+    if v.is_passthrough() {
+        return (bytes_copy_vec(req_bytes), .Some(op))
+    }
+    let mode = JsonMode.Noop
+    if op == "set_inventory_slot" || op == "set_cursor_stack" || op == "give_item" || op == "set_open_gui_slot" || op == "spawn_item" || op == "set_entity_equipment" {
+        mode = .RequestStack
+    } else if op == "set_inventory_contents" || op == "set_ender_chest" {
+        mode = .RequestSlots
+    } else if op == "open_gui" {
+        mode = .RequestOpenGui
+    } else if op == "break_block_naturally" {
+        mode = .RequestTool
+    } else if op == "add_shaped_recipe" || op == "add_shapeless_recipe" {
+        mode = .RequestResult
+    }
+    if mode == JsonMode.Noop {
+        return (bytes_copy_vec(req_bytes), .Some(op))
+    }
+    let rewritten = rewrite_json_if_changed(req_bytes, mode, mut v)
+    match rewritten {
+        .Some(out) => (out, .Some(op)),
+        .None => (bytes_copy_vec(req_bytes), .Some(op)),
+    }
+}
+
+pub fn ViaBridge.translate_host_response_json(mut v: ViaBridge, req_op: Option<str>, resp_bytes: [u8]) -> Vec<u8> {
+    let .Some(op) = req_op else {
+        return bytes_copy_vec(resp_bytes)
+    }
+    if v.is_passthrough() {
+        return bytes_copy_vec(resp_bytes)
+    }
+    let mode = JsonMode.Noop
+    if op == "get_inventory_contents" || op == "get_ender_chest" || op == "roll_loot_table" {
+        mode = .ResponseValues
+    } else if op == "get_cursor_stack" || op == "get_entity_equipment" {
+        mode = .ResponseValue
+    } else if op == "list_entities" {
+        mode = .ResponseListEntities
+    } else if op == "get_entity" {
+        mode = .ResponseGetEntity
+    }
+    if mode == JsonMode.Noop {
+        return bytes_copy_vec(resp_bytes)
+    }
+    let rewritten = rewrite_json_if_changed(resp_bytes, mode, mut v)
+    match rewritten {
+        .Some(out) => out,
+        .None => bytes_copy_vec(resp_bytes),
+    }
+}
+
+pub fn ViaBridge.translate_event_in_json(mut v: ViaBridge, event_bytes: [u8]) -> Vec<u8> {
+    let ev_opt = json_get_str_field(event_bytes, "event")
+    let .Some(ev) = ev_opt else {
+        return bytes_copy_vec(event_bytes)
+    }
+    if ev == "join" {
+        let eid_opt = json_get_nested_i64(event_bytes, "player", "eid")
+        if eid_opt is .Some(eid) {
+            v.on_player_join(eid.to_i32())
+        }
+        return bytes_copy_vec(event_bytes)
+    }
+    if ev == "quit" {
+        let eid_opt = json_get_i64_field(event_bytes, "eid")
+        if eid_opt is .Some(eid) {
+            v.on_player_quit(eid.to_i32())
+        }
+        return bytes_copy_vec(event_bytes)
+    }
+    if v.is_passthrough() {
+        return bytes_copy_vec(event_bytes)
+    }
+    let mode = JsonMode.Noop
+    if ev == "block_break" || ev == "block_place" {
+        mode = .EventBlockState
+    } else if ev == "inventory_changed" {
+        mode = .EventInventoryChanged
+    } else if ev == "block_drop_item" || ev == "death_player" || ev == "death_mob" || ev == "loot_generate" {
+        mode = .EventDrops
+    } else if ev == "item_use" || ev == "item_consume" || ev == "pickup_item" || ev == "item_spawn" || ev == "swing" {
+        mode = .EventStack
+    } else if ev == "inventory_click" {
+        mode = .EventClick
+    } else if ev == "inventory_drag" {
+        mode = .EventDrag
+    } else if ev == "craft_item" || ev == "prepare_anvil" {
+        mode = .EventResult
+    } else if ev == "prepare_item_craft" {
+        mode = .EventPrepareCraft
+    } else if ev == "fish" {
+        mode = .EventCaught
+    }
+    if mode == JsonMode.Noop {
+        return bytes_copy_vec(event_bytes)
+    }
+    let rewritten = rewrite_json_if_changed(event_bytes, mode, mut v)
+    match rewritten {
+        .Some(out) => out,
+        .None => bytes_copy_vec(event_bytes),
+    }
+}
+
+pub fn ViaBridge.translate_outcome_out_json(mut v: ViaBridge, outcome_bytes: [u8]) -> Vec<u8> {
+    if v.is_passthrough() {
+        return bytes_copy_vec(outcome_bytes)
+    }
+    let rewritten = rewrite_json_if_changed(outcome_bytes, JsonMode.OutcomeAll, mut v)
+    match rewritten {
+        .Some(out) => out,
+        .None => bytes_copy_vec(outcome_bytes),
+    }
+}

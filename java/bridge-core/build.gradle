@@ -1,0 +1,42 @@
+plugins {
+    id 'java'
+}
+
+def cacheDir = file('../../paper-bridge-cache')
+def patchedJar = file('../../paper-bridge-cache/versions/26.3/paper-26.3.jar')
+def paperLibs = fileTree('../../paper-bridge-cache/libraries') { include '**/*.jar' }
+
+dependencies {
+    compileOnly project(':bridge-agent')
+    compileOnly 'io.papermc.paper:paper-api:26.3.build.273-stable'
+    if (patchedJar.exists()) {
+        compileOnly files(patchedJar)
+        compileOnly paperLibs
+    }
+    testImplementation project(':bridge-agent')
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.11.4'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+    testImplementation 'io.papermc.paper:paper-api:26.3.build.273-stable'
+    if (patchedJar.exists()) {
+        testImplementation files(patchedJar)
+        testImplementation paperLibs
+    }
+}
+
+jar {
+    archiveFileName = 'paper-bridge.jar'
+}
+
+test {
+    useJUnitPlatform()
+    jvmArgs '--enable-native-access=ALL-UNNAMED'
+    if (System.getProperty('beichen.nativeLib')) {
+        systemProperty 'beichen.nativeLib', System.getProperty('beichen.nativeLib')
+    }
+    if (System.getProperty('beichen.agentJar')) {
+        systemProperty 'beichen.agentJar', System.getProperty('beichen.agentJar')
+    }
+    testLogging {
+        showStandardStreams = true
+    }
+}

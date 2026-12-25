@@ -1,0 +1,3 @@
+rootProject.name = 'beichen-paper-bridge-java'
+include('bridge-agent')
+include('bridge-core')

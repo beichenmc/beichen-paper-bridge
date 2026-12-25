@@ -1,0 +1,176 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  BLOOD_INSTALLER_REF: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+  BLOOD_INSTALLER_SHA256: "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3"
+  BLOOD_CPU: "generic"
+
+jobs:
+  verify:
+    name: Blood 0.0.23 + JDK 25 Agent + Hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Configure Blood cache paths
+        run: |
+          echo "BLOOD_CACHE_DIR=$RUNNER_TEMP/blood-cache" >> "$GITHUB_ENV"
+          echo "BLOOD_DB=$RUNNER_TEMP/blood-db" >> "$GITHUB_ENV"
+
+      - name: Install system prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang curl ca-certificates tar gzip python3
+
+      - name: Setup OpenJDK 25 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Setup Gradle 9.8.0
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "9.8.0"
+
+      - name: Cache Blood ${{ env.BLOOD_VERSION }} toolchain
+        id: cache-blood
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.blood/toolchains/v${{ env.BLOOD_VERSION }}
+            ~/.blood/bin
+            ~/.blood/default
+          key: blood-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-22bc7b48
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        if: steps.cache-blood.outputs.cache-hit != 'true'
+        run: |
+          installer="$(mktemp "$RUNNER_TEMP/blood-install.XXXXXX.sh")"
+          trap 'rm -f "$installer"' EXIT
+          curl -fsSL "https://github.com/anomalyco/blood/raw/${BLOOD_INSTALLER_REF}/tools/install/install.sh" -o "$installer"
+          echo "${BLOOD_INSTALLER_SHA256}  ${installer}" | sha256sum -c -
+          sh "$installer" --version "$BLOOD_VERSION"
+
+      - name: Add Blood to PATH and verify
+        run: |
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Cache Blood incremental store
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ env.BLOOD_CACHE_DIR }}
+            ${{ env.BLOOD_DB }}
+          key: blood-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('package.blood', 'c_shim/*', 'pkg/**/*.blood') }}
+          restore-keys: |
+            blood-store-${{ runner.os }}-${{ runner.arch }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Check native addon (Blood)
+        run: blood check --all-errors
+
+      - name: Lint native addon (Blood)
+        run: blood lint pkg/
+
+      - name: Test native addon (Blood)
+        run: blood test --all-reaching
+
+      - name: Build native addon cdylib
+        run: |
+          mkdir -p dist
+          blood build xb_paper_bridge.beichen_native_addon_init --release --opt 3 --lto full --emit cdylib -o dist/libxbeichen_paper_bridge.so
+          ls -lh dist/libxbeichen_paper_bridge.so
+
+      # Note: `:bridge-core` compiles against operator-local EULA-accepted Paper artifacts
+      # (`paper-bridge-cache/versions/26.3/paper-26.3.jar` + `libraries/`), which are never
+      # committed or auto-accepted in CI. `:bridge-agent` uses JDK 25 `java.lang.classfile`
+      # with zero third-party bytecode dependencies and is built and tested in full below.
+      - name: Build & test JDK 25 bytecode agent
+        working-directory: java
+        run: |
+          gradle --no-daemon :bridge-agent:test :bridge-agent:jar
+          ls -lh bridge-agent/build/libs/paper-bridge-agent.jar
+
+      - name: Verify agent JAR has zero ByteBuddy entries
+        run: |
+          if jar tf java/bridge-agent/build/libs/paper-bridge-agent.jar | grep -qi bytebuddy; then
+            echo "FAIL: unexpected ByteBuddy entry in paper-bridge-agent.jar"
+            exit 1
+          fi
+          echo "ok: 0 ByteBuddy entries in paper-bridge-agent.jar"
+
+      - name: License, EULA & hygiene audit
+        run: |
+          python3 - <<'PY'
+          import re
+          import subprocess
+          import sys
+
+          fail = False
+
+          # 1. GPLv3 LICENSE check
+          lic = open("LICENSE", encoding="utf-8").read()
+          if "GNU GENERAL PUBLIC LICENSE" not in lic or "Version 3" not in lic:
+              print("FAIL: root GPLv3 LICENSE missing or malformed")
+              fail = True
+
+          # 2. Zero tracked JARs in public snapshot (only optional private gradle-wrapper.jar allowed); zero Mojang/Paper/EULA artifacts
+          tracked = subprocess.check_output(["git", "ls-files"]).decode().splitlines()
+          jars = [p for p in tracked if p.endswith(".jar")]
+          unexpected_jars = [p for p in jars if p != "java/gradle/wrapper/gradle-wrapper.jar"]
+          if unexpected_jars:
+              print(f"FAIL: unexpected tracked JARs: {unexpected_jars}")
+              fail = True
+
+          bad_re = re.compile(
+              r"(^|/)(paper-bridge-cache|paper-plugins|vanilla-data|\.vanilla|\.vanilla-cache|en_us\.json|eula\.txt)(/|$)|\.(class|nbt|mca|so|dylib|dll)$"
+          )
+          bad_files = [p for p in tracked if bad_re.search(p)]
+          if bad_files:
+              print(f"FAIL: forbidden artifact(s) tracked in git: {bad_files}")
+              fail = True
+
+          # 3. Forbidden internal/PII strings & CRLF check
+          forbidden = re.compile(
+              r"espectral|\bovm[123]\b|\bnvh1\b|\bsprk\b|\bdevlin\b|uhce\.top|decompiled|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}",
+              re.IGNORECASE,
+          )
+          email_re = re.compile(r"[A-Za-z0-9._%+-]+@(gmail|hotmail|outlook|yahoo)\.com", re.IGNORECASE)
+          for path in tracked:
+              if path.endswith(".jar") or path == "LICENSE":
+                  continue
+              raw = open(path, "rb").read()
+              if b"\r" in raw and not path.endswith(".bat"):
+                  print(f"FAIL: CRLF found in {path}")
+                  fail = True
+              if path == ".github/workflows/ci.yml":
+                  continue
+              text = raw.decode("utf-8", errors="ignore")
+              if forbidden.search(text):
+                  print(f"FAIL: forbidden string found in {path}")
+                  fail = True
+              if email_re.search(text):
+                  print(f"FAIL: personal email found in {path}")
+                  fail = True
+
+          if fail:
+              sys.exit(1)
+          print(f"ok: license, EULA, and hygiene checks passed ({len(tracked)} tracked files)")
+          PY

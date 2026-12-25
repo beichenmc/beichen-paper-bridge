@@ -1,0 +1,810 @@
+/// Unit tests for `xb_paper_bridge`: config defaults/TOML parser, addon-init
+/// JSON roundtrip, bridge config JSON, EULA gate, `.jar` plugin scan, SHA-256,
+/// protocol compatibility guard, and ViaBridge passthrough/translation.
+namespace xb_paper_bridge
+
+priv fn test_init_cfg(mc_version: str, protocol: i32) -> AddonInitConfig {
+    AddonInitConfig {
+        server_root: ".",
+        plugins_dir: "plugins",
+        native_dir: "plugins/native",
+        world_dir: "world",
+        minecraft_version: mc_version.clone(),
+        protocol_version: protocol,
+        eula_accepted: true,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Config defaults and `paper-bridge.toml`
+// ---------------------------------------------------------------------------
+
+test "bridge_config_defaults_match_pinned_release" {
+    let def = BridgeConfig.default()
+    assert def.plugins_dir == "paper-plugins"
+    assert def.cache_dir == "paper-bridge-cache"
+    assert def.libjvm_path is .None
+    assert def.java_bin is .None
+    assert def.paper_version == "26.3"
+    assert def.paper_build == 277u32
+    assert def.paper_url == DEFAULT_PAPER_URL
+    assert def.paper_sha256 == DEFAULT_PAPER_SHA256
+    assert def.expected_protocol_version == 777
+    assert def.via_mappings_path is .None
+    assert !def.via_translated
+    assert !def.allow_protocol_mismatch
+    assert !def.start_when_empty
+    assert def.jvm_args.len() == 6u64
+    assert def.jvm_args[0] == "-Xms512M"
+    assert def.jvm_args[1] == "-Xmx1400M"
+    assert def.extra_passthrough_packet_ids.is_empty()
+
+    // Empty (and comment-only) TOML yields defaults.
+    let .Ok(empty) = parse_bridge_config_toml("") else { assert false; return }
+    assert empty.plugins_dir == "paper-plugins"
+    assert empty.paper_version == "26.3"
+    assert empty.paper_build == 277u32
+    assert empty.expected_protocol_version == 777
+    assert empty.jvm_args.len() == 6u64
+
+    let .Ok(comments_only) = parse_bridge_config_toml("# nothing here\n\n") else { assert false; return }
+    assert comments_only.cache_dir == "paper-bridge-cache"
+    assert !comments_only.start_when_empty
+}
+
+test "parse_bridge_config_toml_overrides_multiline_args_and_comments" {
+    let text = """
+    # top-level comment
+    plugins_dir = "custom-plugins" # trailing comment
+    cache_dir = 'cache-dir'
+    paper_version = "26.4"
+    paper_build = 300
+    expected_protocol_version = 778
+    allow_protocol_mismatch = true
+    start_when_empty = true
+    via_mappings_path = "via/mappings.bin.zlib"
+    jvm_args = [
+      "-Xms256M", # heap floor
+      "-Xmx1G",
+      "-XX:+UseG1GC",
+    ]
+    extra_passthrough_packet_ids = [1, 2, 3]
+    unknown_key = "ignored"
+    """
+    let .Ok(cfg) = parse_bridge_config_toml(text) else { assert false; return }
+    assert cfg.plugins_dir == "custom-plugins"
+    assert cfg.cache_dir == "cache-dir"
+    assert cfg.paper_version == "26.4"
+    assert cfg.paper_build == 300u32
+    assert cfg.expected_protocol_version == 778
+    assert cfg.allow_protocol_mismatch
+    assert cfg.start_when_empty
+    if cfg.via_mappings_path is .Some(p) {
+        assert p == "via/mappings.bin.zlib"
+    } else {
+        assert false
+    }
+    assert cfg.jvm_args.len() == 3u64
+    assert cfg.jvm_args[0] == "-Xms256M"
+    assert cfg.jvm_args[1] == "-Xmx1G"
+    assert cfg.jvm_args[2] == "-XX:+UseG1GC"
+    assert cfg.extra_passthrough_packet_ids.len() == 3u64
+    assert cfg.extra_passthrough_packet_ids[2] == 3
+}
+
+test "parse_bridge_config_toml_rejects_invalid_input" {
+    let unterminated = parse_bridge_config_toml("plugins_dir = \"oops\n")
+    assert unterminated.is_err()
+
+    let bad_int = parse_bridge_config_toml("paper_build = notanumber\n")
+    assert bad_int.is_err()
+
+    let bad_bool = parse_bridge_config_toml("start_when_empty = maybe\n")
+    assert bad_bool.is_err()
+
+    let duplicate = parse_bridge_config_toml("start_when_empty = true\nstart_when_empty = false\n")
+    assert duplicate.is_err()
+}
+
+// ---------------------------------------------------------------------------
+// JSON codecs
+// ---------------------------------------------------------------------------
+
+test "addon_init_config_json_roundtrip" {
+    let cfg = AddonInitConfig {
+        server_root: "server root",
+        plugins_dir: "plugins",
+        native_dir: "plugins/native",
+        world_dir: "worlds\\main",
+        minecraft_version: "26.4",
+        protocol_version: 778,
+        eula_accepted: true,
+    }
+    let json = encode_init_config(cfg)
+    assert json.contains("\"server_root\":\"server root\"")
+    assert json.contains("\"world_dir\":\"worlds\\\\main\"")
+    assert json.contains("\"protocol_version\":778")
+    assert json.contains("\"eula_accepted\":true")
+
+    let bytes = std.bytes.of_str(json)
+    let .Ok(decoded) = decode_init_config(bytes.view_of()) else { assert false; return }
+    assert decoded.server_root == "server root"
+    assert decoded.plugins_dir == "plugins"
+    assert decoded.native_dir == "plugins/native"
+    assert decoded.world_dir == "worlds\\main"
+    assert decoded.minecraft_version == "26.4"
+    assert decoded.protocol_version == 778
+    assert decoded.eula_accepted
+
+    let missing = std.bytes.of_str("{}")
+    let missing_res = decode_init_config(missing.view_of())
+    assert missing_res.is_err()
+}
+
+test "encode_bridge_config_json_contains_expected_fields" {
+    let cfg = BridgeConfig.default()
+    let json = encode_bridge_config_json(cfg)
+    assert json.contains("\"plugins_dir\":\"paper-plugins\"")
+    assert json.contains("\"cache_dir\":\"paper-bridge-cache\"")
+    assert json.contains("\"libjvm_path\":null")
+    assert json.contains("\"java_bin\":null")
+    assert json.contains("\"paper_version\":\"26.3\"")
+    assert json.contains("\"paper_build\":277")
+    assert json.contains("\"paper_url\":\"https://fill-data.papermc.io/v1/objects/7b1ede07ecd07adea3b6fa1f6438a4e05c9ad7884306f9f91529e702be66c425/paper-26.3-277.jar\"")
+    assert json.contains("\"paper_sha256\":\"7b1ede07ecd07adea3b6fa1f6438a4e05c9ad7884306f9f91529e702be66c425\"")
+    assert json.contains("\"expected_protocol_version\":777")
+    assert json.contains("\"via_mappings_path\":null")
+    assert json.contains("\"via_translated\":false")
+    assert json.contains("\"allow_protocol_mismatch\":false")
+    assert json.contains("\"start_when_empty\":false")
+    assert json.contains("\"jvm_args\":[\"-Xms512M\",\"-Xmx1400M\"")
+    assert json.contains("\"extra_passthrough_packet_ids\":[]")
+}
+
+// ---------------------------------------------------------------------------
+// EULA gate, plugin scan, SHA-256
+// ---------------------------------------------------------------------------
+
+test "verify_local_eula_file_absent_true_false_and_comments" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pb-eula")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let eula_path = std.r#test.TempDir.join(tmp, "eula.txt")?
+
+        // Absent eula.txt is allowed here; eula_accepted from the host is checked separately.
+        assert verify_local_eula_file(root).is_ok()
+
+        std.sys.write_text(eula_path, "eula=true\n")?
+        assert verify_local_eula_file(root).is_ok()
+
+        std.sys.write_text(eula_path, "# eula=false\neula=true\n")?
+        assert verify_local_eula_file(root).is_ok()
+
+        std.sys.write_text(eula_path, "eula = TRUE # accepted\n")?
+        assert verify_local_eula_file(root).is_ok()
+
+        std.sys.write_text(eula_path, "eula=false\n")?
+        assert verify_local_eula_file(root).is_err()
+
+        std.sys.write_text(eula_path, "# only comments\n")?
+        assert verify_local_eula_file(root).is_err()
+    }
+}
+
+test "has_jar_plugins_ignores_hidden_dirs_and_non_jar_suffixes" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pb-jars")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let dir = std.path.join(root, "paper-plugins")
+        std.sys.Fs.make_dir_all(dir)?
+
+        // Missing directory -> false.
+        assert !has_jar_plugins(std.path.join(root, "missing"))
+
+        // Empty directory -> false.
+        assert !has_jar_plugins(dir)
+
+        // Hidden dotfile, wrong suffix, and a directory named `*.jar` -> false.
+        std.sys.write_text(std.path.join(dir, ".foo.jar"), "x")?
+        std.sys.write_text(std.path.join(dir, "Example.jar.disabled"), "x")?
+        std.sys.Fs.make_dir_all(std.path.join(dir, "dir.jar"))?
+        assert !has_jar_plugins(dir)
+
+        // Real plugin.jar -> true.
+        std.sys.write_text(std.path.join(dir, "plugin.jar"), "x")?
+        assert has_jar_plugins(dir)
+    }
+}
+
+test "has_jar_plugins_accepts_uppercase_jar_extension" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pb-jars-upper")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let dir = std.path.join(std.r#test.TempDir.path(tmp), "plugins")
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(std.path.join(dir, "Test.JAR"), "PK")?
+        assert has_jar_plugins(dir)
+    }
+}
+
+test "sha256_file_hex_matches_known_abc_vector" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pb-sha")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let path = std.r#test.TempDir.join(tmp, "abc.txt")?
+        std.sys.write_text(path, "abc")?
+        let .Ok(hex) = sha256_file_hex(path) else { assert false; return }
+        assert hex == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+
+        let missing = sha256_file_hex(std.path.join(root, "missing.bin"))
+        assert missing.is_err()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Protocol compatibility guard
+// ---------------------------------------------------------------------------
+
+test "validate_protocol_compatibility_matching_mismatch_and_override" {
+    let cfg = BridgeConfig.default()
+    let matching = test_init_cfg("26.3", 777)
+    let res_match = validate_protocol_compatibility(matching, cfg)
+    assert res_match.is_ok()
+    if res_match is .Ok(warn_opt) {
+        assert warn_opt.is_none()
+    }
+
+    let mismatch = test_init_cfg("26.4", 778)
+    let blocked = validate_protocol_compatibility(mismatch, cfg)
+    assert blocked.is_err()
+    if blocked is .Err(msg) {
+        assert msg.contains("777") && msg.contains("778") && msg.contains("26.4")
+        assert msg.contains("allow_protocol_mismatch")
+    }
+
+    let cfg_allow = BridgeConfig.default()
+    cfg_allow.allow_protocol_mismatch = true
+    let warned = validate_protocol_compatibility(mismatch, cfg_allow)
+    assert warned.is_ok()
+    if warned is .Ok(warn_opt) {
+        if warn_opt is .Some(warn) {
+            assert warn.contains("allow_protocol_mismatch")
+            assert warn.contains("777") && warn.contains("778")
+        } else {
+            assert false
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ViaBridge passthrough and synthetic BVIA0002 translation
+// ---------------------------------------------------------------------------
+
+priv fn tb_push_i16(mut b: std.bytes.Bytes, v: i16) {
+    b.push_u16_le(v.to_u16())
+}
+
+/// Builds a minimal zlib-compressed `BVIA0002` archive with 16 base versions
+/// (763..=778; parser expands 778 -> 779):
+/// - Play clientbound canonical 118 (SetObjective, non-special-cased) is raw 42
+///   in 777 (idx 14) and raw 43 in 778 (idx 15).
+/// - Block-state hop 777 <-> 778 maps state 5 <-> 50.
+/// - Item registry hop 777 <-> 778 maps item 5 <-> 6.
+/// - No named registries / JSON pool (not required by the parser).
+priv fn tb_build_synthetic_mappings() -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(16384u64)
+    b.push_str("BVIA0002")
+    b.push_u32_le(16u32)
+
+    // 6 packet tables: Login/Config/Play x clientbound/serverbound.
+    b.push_u32_le(6u32)
+    for t in 0..6u64 {
+        if t == 4u64 {
+            b.push_u32_le(119u32)
+            for v in 0..16u64 {
+                for c in 0..119u64 {
+                    if c == 118u64 && v == 14u64 {
+                        tb_push_i16(mut b, 42i16)
+                    } else if c == 118u64 && v == 15u64 {
+                        tb_push_i16(mut b, 43i16)
+                    } else {
+                        tb_push_i16(mut b, -1i16)
+                    }
+                }
+            }
+        } else {
+            b.push_u32_le(1u32)
+            for _ in 0..16u64 {
+                tb_push_i16(mut b, 0i16)
+            }
+        }
+    }
+
+    // 15 adjacent block-state hops: identity except hop 14 (777 -> 778).
+    for hop in 0..15u64 {
+        if hop == 14u64 {
+            b.push_u32_le(64u32)
+            for i in 0..64u64 {
+                if i == 5u64 {
+                    b.push_u16_le(50u16)
+                } else {
+                    b.push_u16_le(i.to_u16())
+                }
+            }
+            b.push_u32_le(64u32)
+            for i in 0..64u64 {
+                if i == 50u64 {
+                    b.push_u16_le(5u16)
+                } else {
+                    b.push_u16_le(i.to_u16())
+                }
+            }
+        } else {
+            b.push_u32_le(0u32)
+            b.push_u32_le(0u32)
+        }
+    }
+
+    // 19 static registries: only Item (idx 1) hop 14 maps item 5 <-> 6.
+    b.push_u32_le(19u32)
+    for reg in 0..19u64 {
+        for hop in 0..15u64 {
+            if reg == 1u64 && hop == 14u64 {
+                b.push_u32_le(16u32)
+                for i in 0..16u64 {
+                    if i == 5u64 {
+                        tb_push_i16(mut b, 6i16)
+                    } else {
+                        tb_push_i16(mut b, i.to_i16())
+                    }
+                }
+                b.push_u32_le(16u32)
+                for i in 0..16u64 {
+                    if i == 6u64 {
+                        tb_push_i16(mut b, 5i16)
+                    } else {
+                        tb_push_i16(mut b, i.to_i16())
+                    }
+                }
+            } else {
+                b.push_u32_le(0u32)
+                b.push_u32_le(0u32)
+            }
+        }
+    }
+
+    b.push_u32_le(0u32)
+
+    let raw = std.bytes.Bytes.into_vec(move b)
+    std.compress.deflate.deflate_zlib(raw.view_of())
+}
+
+test "via_bridge_passthrough_patch_pair_and_synthetic_translation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("pb-via")?
+        defer std.r#test.TempDir.close_quiet(move tmp)
+        let root = std.r#test.TempDir.path(tmp)
+        let mappings_path = std.r#test.TempDir.join(tmp, "mappings.bin.zlib")?
+        let archive = tb_build_synthetic_mappings()
+        std.sys.Fs.write(mappings_path, archive)?
+        let maps_opt: Option<str> = .Some(mappings_path.clone())
+
+        // 777 == 777: zero-overhead passthrough.
+        let .Ok(same) = ViaBridge.init(777, 777, maps_opt, root, root) else { assert false; return }
+        assert ViaBridge.is_passthrough(same)
+        let body = std.bytes.of_str("abc")
+        let .Ok(same_res) = same.translate_s2c_play(7, 42, body.view_of()) else { assert false; return }
+        assert same_res.len() == 1u64
+        assert same_res[0].0 == 42
+        assert same_res[0].1.len() == 3u64
+        assert same_res[0].1[0] == 97u8 && same_res[0].1[1] == 98u8 && same_res[0].1[2] == 99u8
+
+        // 778 <-> 779 patch pair: raw IDs and bodies pass through untouched
+        // (123/77 are absent from the synthetic table, so only the patch-pair
+        // shortcut can return them instead of dropping them).
+        let .Ok(patch) = ViaBridge.init(778, 779, maps_opt, root, root) else { assert false; return }
+        assert !ViaBridge.is_passthrough(patch)
+        let patch_body = std.bytes.of_str("xy")
+        let .Ok(patch_res) = patch.translate_s2c_play(7, 123, patch_body.view_of()) else { assert false; return }
+        assert patch_res.len() == 1u64
+        assert patch_res[0].0 == 123
+        assert patch_res[0].1.len() == 2u64
+        assert patch_res[0].1[0] == 120u8 && patch_res[0].1[1] == 121u8
+
+        let .Ok(patch_rev) = ViaBridge.init(779, 778, maps_opt, root, root) else { assert false; return }
+        assert !ViaBridge.is_passthrough(patch_rev)
+        let .Ok(rev_res) = patch_rev.translate_s2c_play(7, 77, patch_body.view_of()) else { assert false; return }
+        assert rev_res.len() == 1u64
+        assert rev_res[0].0 == 77
+        assert rev_res[0].1.len() == 2u64
+
+        // 777 <-> 778: synthetic block-state, packet-ID, and JSON field translation.
+        let .Ok(vb) = ViaBridge.init(777, 778, maps_opt, root, root) else { assert false; return }
+        assert !ViaBridge.is_passthrough(vb)
+
+        assert vb.map_block_state_paper_to_host(5u32) is .Some(50u32)
+        assert vb.map_block_state_host_to_paper(50u32) is .Some(5u32)
+        assert vb.map_block_state_paper_to_host(0u32) is .Some(0u32)
+        assert vb.map_block_state_host_to_paper(0u32) is .Some(0u32)
+        assert vb.map_block_state_paper_to_host(1000u32) is .None
+        assert vb.map_block_state_host_to_paper(1000u32) is .None
+
+        let pkt_body = std.bytes.of_str("payload")
+        let .Ok(pkts) = vb.translate_s2c_play(7, 42, pkt_body.view_of()) else { assert false; return }
+        assert pkts.len() == 1u64
+        assert pkts[0].0 == 43
+        assert pkts[0].1.len() == 7u64
+        assert pkts[0].1[0] == 112u8 && pkts[0].1[6] == 100u8
+
+        let .Ok(dropped) = vb.translate_s2c_play(7, 999, pkt_body.view_of()) else { assert false; return }
+        assert dropped.is_empty()
+
+        // Event JSON: host state_id 50 -> paper state_id 5.
+        let ev = std.bytes.of_str("{\"event\":\"block_break\",\"state_id\":50}")
+        let ev_out = vb.translate_event_in_json(ev.view_of())
+        let ev_c = std.json.Cursor.new(ev_out.view_of())
+        assert ev_c.field("event")?.as_str()? == "block_break"
+        assert ev_c.field("state_id")?.as_u64()? == 5u64
+
+        // Host request JSON: Base64 slot [1,5,0,0] (paper item 5, empty
+        // added/removed component patches) -> [1,6,0,0] (host item 6).
+        let req = std.bytes.of_str("{\"op\":\"give_item\",\"stack_b64\":\"AQUAAA==\"}")
+        let (req_out, req_op) = vb.translate_host_request_json(req.view_of())
+        if req_op is .Some(op) {
+            assert op == "give_item"
+        } else {
+            assert false
+        }
+        let req_c = std.json.Cursor.new(req_out.view_of())
+        assert req_c.field("op")?.as_str()? == "give_item"
+        assert req_c.field("stack_b64")?.as_str()? == "AQYAAA=="
+
+        // Host response JSON: host slot [1,6,0,0] -> paper slot [1,5,0,0].
+        let resp = std.bytes.of_str("{\"res\":\"ok\",\"value\":\"AQYAAA==\"}")
+        let resp_out = vb.translate_host_response_json(.Some("get_cursor_stack"), resp.view_of())
+        let resp_c = std.json.Cursor.new(resp_out.view_of())
+        assert resp_c.field("value")?.as_str()? == "AQUAAA=="
+
+        // Outcome JSON (paper -> host): paper slot [1,5,0,0] -> host slot [1,6,0,0].
+        let outcome = std.bytes.of_str("{\"stack_b64\":\"AQUAAA==\"}")
+        let outcome_out = vb.translate_outcome_out_json(outcome.view_of())
+        let outcome_c = std.json.Cursor.new(outcome_out.view_of())
+        assert outcome_c.field("stack_b64")?.as_str()? == "AQYAAA=="
+    }
+}
+
+// ---------------------------------------------------------------------------
+// JDK 25 FFM hot-path bridge, ring buffer, overflow, and ViaBridge tests
+// ---------------------------------------------------------------------------
+
+priv fn ffm_read_resp_bytes(n: u64) -> Vec<u8> needs { JniShim } {
+    if n == 0u64 {
+        let empty: Vec<u8> = []
+        return empty
+    }
+    let out = std.bytes.Bytes.zeroed(n)
+    let _c = JniShim.xb_shim_ffm_read_resp(mut out.slice_mut(0, n))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn ffm_read_i32_le(data: [u8]) -> i32 {
+    let b0 = data[0].to_u32()
+    let b1 = data[1].to_u32()
+    let b2 = data[2].to_u32()
+    let b3 = data[3].to_u32()
+    (b0 | (b1 << 8u32) | (b2 << 16u32) | (b3 << 24u32)).to_i32()
+}
+
+priv fn ffm_read_u64_le(data: [u8]) -> u64 {
+    let v = 0u64
+    for i in 0..8u64 {
+        v = v | (data[i].to_u64() << (i * 8u64))
+    }
+    v
+}
+
+priv fn ffm_ring_push_pad(mut b: std.bytes.Bytes, payload_len: u64) {
+    let rem = payload_len & 3u64
+    if rem != 0u64 {
+        for _ in 0..(4u64 - rem) {
+            b.push_byte(0u8)
+        }
+    }
+}
+
+priv fn ffm_ring_push_record(mut b: std.bytes.Bytes, op: u16, payload: [u8]) {
+    b.push_u16_le(op)
+    b.push_u16_le(0u16)
+    b.push_u32_le(payload.len().to_u32())
+    b.push_bytes(payload)
+    ffm_ring_push_pad(mut b, payload.len())
+}
+
+priv fn ffm_capture_req_bytes() -> Vec<u8> needs { JniShim } {
+    let n = JniShim.xb_shim_ffm_capture_last_req_len()
+    if n == 0u64 {
+        let empty: Vec<u8> = []
+        return empty
+    }
+    let out = std.bytes.Bytes.zeroed(n)
+    let _c = JniShim.xb_shim_ffm_capture_last_req(mut out.slice_mut(0, n))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+test "ffm_table_layout_and_caps" {
+    provide { JniShim } {
+        let tbl = JniShim.xb_c_ffm_get_table()
+        assert tbl != 0u64
+        assert JniShim.xb_shim_ffm_is_initialized() == 1u64
+        assert JniShim.xb_shim_ffm_table_u32(0u32) == 1u32
+        assert JniShim.xb_shim_ffm_table_u32(4u32) == 160u32
+        assert JniShim.xb_shim_ffm_table_u64(8u32) != 0u64
+        assert JniShim.xb_shim_ffm_table_u32(16u32) == 262144u32
+        assert JniShim.xb_shim_ffm_table_u32(20u32) == 262144u32
+        assert JniShim.xb_shim_ffm_table_u64(24u32) != 0u64
+        assert JniShim.xb_shim_ffm_table_u64(32u32) != 0u64
+        assert JniShim.xb_shim_ffm_table_u32(40u32) == 524288u32
+        assert JniShim.xb_shim_ffm_table_u32(44u32) == 1u32
+        // All 12 function pointers non-null (offsets 48..136)
+        let off = 48u32
+        while off <= 136u32 {
+            assert JniShim.xb_shim_ffm_table_u64(off) != 0u64
+            off = off + 8u32
+        }
+        assert JniShim.xb_shim_ffm_table_u64(144u32) == 0u64
+        assert JniShim.xb_shim_ffm_table_u64(152u32) == 0u64
+    }
+}
+
+test "ffm_loopback_all_ops_and_subops" {
+    provide { JniShim } {
+        let _ = JniShim.xb_c_ffm_bench_stats(1u32)
+        assert JniShim.xb_c_ffm_bench_set_loopback(1i32) == 0i32
+        assert JniShim.xb_c_ffm_bench_set_loopback(1i32) == 0i32
+
+        let world = std.bytes.of_str("world")
+        let empty: Vec<u8> = []
+        let pkt = std.bytes.of_str("hello")
+
+        // Block ops
+        let st = JniShim.xb_shim_ffm_get_block(world.view_of(), 2i32, 3i32, 4i32, 0u32)
+        let expected_st = ((2i32 * 31i32 + 3i32 * 17i32 + 4i32) & 32767i32)
+        assert st == expected_st
+        assert JniShim.xb_shim_ffm_get_block(world.view_of(), 2i32, -100i32, 4i32, 1u32) == -1i32
+        assert JniShim.xb_shim_ffm_set_block(world.view_of(), 1i32, 64i32, 2i32, 12i32, 3i32) == 1i32
+        assert JniShim.xb_shim_ffm_set_block(world.view_of(), 1i32, 64i32, 2i32, -1i32, 3i32) == 0i32
+
+        // Packet ops
+        assert JniShim.xb_shim_ffm_send_packet(7i32, 42i32, pkt.view_of()) == 1i32
+        assert JniShim.xb_shim_ffm_broadcast_packet(world.view_of(), 42i32, pkt.view_of()) == 1i32
+
+        // JSON scratch op
+        let req = std.bytes.of_str("{\"op\":\"ping\"}")
+        JniShim.xb_shim_ffm_write_req(req.view_of())
+        let jn = JniShim.xb_c_ffm_call_json(req.len().to_u32())
+        assert jn > 0i32
+        let jresp = ffm_read_resp_bytes(jn.to_u64())
+        assert std.text.from_utf8_lossy(jresp.view_of()) == "{\"res\":\"ok\"}"
+
+        // World queries (all 6 sub-ops)
+        let hm = std.bytes.of_str("MOTION_BLOCKING")
+        assert JniShim.xb_shim_ffm_world_query(1u32, world.view_of(), 10i32, 20i32, 0i32, hm.view_of()) == 4i32
+        assert ffm_read_i32_le(ffm_read_resp_bytes(4u64).view_of()) == 64i32
+
+        assert JniShim.xb_shim_ffm_world_query(2u32, world.view_of(), 1i32, 2i32, 0i32, empty.view_of()) == 1i32
+        assert ffm_read_resp_bytes(1u64)[0] == 1u8
+
+        assert JniShim.xb_shim_ffm_world_query(3u32, world.view_of(), 1i32, 2i32, 0i32, empty.view_of()) == 0i32
+
+        let biome_n = JniShim.xb_shim_ffm_world_query(4u32, world.view_of(), 0i32, 64i32, 0i32, empty.view_of())
+        assert biome_n > 0i32
+        assert std.text.from_utf8_lossy(ffm_read_resp_bytes(biome_n.to_u64()).view_of()) == "minecraft:plains"
+
+        assert JniShim.xb_shim_ffm_world_query(5u32, world.view_of(), 0i32, 64i32, 0i32, empty.view_of()) == 8i32
+        // IEEE-754 LE bits for 0.8 = 0x3fe999999999999a
+        assert ffm_read_u64_le(ffm_read_resp_bytes(8u64).view_of()) == 0x3fe999999999999au64
+
+        let rule = std.bytes.of_str("keepInventory")
+        let gr_n = JniShim.xb_shim_ffm_world_query(6u32, world.view_of(), 0i32, 0i32, 0i32, rule.view_of())
+        assert gr_n == 4i32
+        assert std.text.from_utf8_lossy(ffm_read_resp_bytes(4u64).view_of()) == "true"
+
+        // Entity queries / mutations (all 9 sub-ops)
+        let perm = std.bytes.Bytes.new()
+        perm.push_str("00000000-0000-0000-0000-000000000001")
+        perm.push_byte(0u8)
+        perm.push_str("test.perm")
+        assert JniShim.xb_shim_ffm_entity_query(1u32, 0i32, 0i32, perm.view_of()) == 1i32
+        assert ffm_read_resp_bytes(1u64)[0] == 1u8
+        assert JniShim.xb_shim_ffm_entity_query(2u32, 0i32, 0i32, perm.view_of()) == 1i32
+        assert ffm_read_resp_bytes(1u64)[0] == 1u8
+
+        let grp = std.bytes.of_str("minecraft:ender_pearl")
+        assert JniShim.xb_shim_ffm_entity_query(3u32, 7i32, 0i32, grp.view_of()) == 4i32
+        assert ffm_read_i32_le(ffm_read_resp_bytes(4u64).view_of()) == 12i32
+
+        let cs_n = JniShim.xb_shim_ffm_entity_query(4u32, 7i32, 0i32, empty.view_of())
+        assert cs_n == 8i32
+        assert std.text.from_utf8_lossy(ffm_read_resp_bytes(8u64).view_of()) == "AQUAAA=="
+
+        assert JniShim.xb_shim_ffm_entity_query(5u32, 7i32, 0i32, empty.view_of()) == 0i32
+        assert JniShim.xb_shim_ffm_entity_query(6u32, 7i32, 8i32, empty.view_of()) == 0i32
+        assert JniShim.xb_shim_ffm_entity_query(7u32, 7i32, 8i32, empty.view_of()) == 0i32
+        assert JniShim.xb_shim_ffm_entity_query(8u32, 7i32, 8i32, empty.view_of()) == 0i32
+        assert JniShim.xb_shim_ffm_entity_query(9u32, 7i32, 0i32, empty.view_of()) == 0i32
+
+        // Total host calls counted = 22 (3 block + 2 pkt + 1 json + 6 wq + 9 eq = 21; set_block(-1) short-circuits)
+        let total = JniShim.xb_c_ffm_bench_stats(1u32)
+        assert total == 21u64
+
+        assert JniShim.xb_c_ffm_bench_set_loopback(0i32) == 0i32
+    }
+}
+
+test "ffm_flush_ring_mixed_and_malformed_rejection" {
+    provide { JniShim } {
+        let _ = JniShim.xb_c_ffm_bench_stats(1u32)
+        assert JniShim.xb_c_ffm_bench_set_loopback(1i32) == 0i32
+
+        let world = std.bytes.of_str("world")
+        let body = std.bytes.of_str("xyz")
+        let ring = std.bytes.Bytes.new()
+
+        // 1: SET_BLOCK
+        let p1 = std.bytes.Bytes.new()
+        p1.push_u16_le(world.len().to_u16())
+        p1.push_byte(3u8)
+        p1.push_byte(0u8)
+        p1.push_u32_le(10u32)
+        p1.push_u32_le(65u32)
+        p1.push_u32_le(20u32)
+        p1.push_u32_le(9u32)
+        p1.push_bytes(world.view_of())
+        ffm_ring_push_record(mut ring, 1u16, p1.view_of())
+
+        // 2: SEND_PACKET
+        let p2 = std.bytes.Bytes.new()
+        p2.push_u32_le(7u32)
+        p2.push_u32_le(42u32)
+        p2.push_u32_le(body.len().to_u32())
+        p2.push_bytes(body.view_of())
+        ffm_ring_push_record(mut ring, 2u16, p2.view_of())
+
+        // 3: BROADCAST_PACKET
+        let p3 = std.bytes.Bytes.new()
+        p3.push_u16_le(world.len().to_u16())
+        p3.push_u16_le(0u16)
+        p3.push_u32_le(43u32)
+        p3.push_u32_le(body.len().to_u32())
+        p3.push_bytes(world.view_of())
+        p3.push_bytes(body.view_of())
+        ffm_ring_push_record(mut ring, 3u16, p3.view_of())
+
+        // 4: JSON_MUTATION
+        let p4 = std.bytes.of_str("{\"op\":\"broadcast_command_trees\"}")
+        ffm_ring_push_record(mut ring, 4u16, p4.view_of())
+
+        // 5: ENTITY_OP (HIDE_ENTITY = 6)
+        let p5 = std.bytes.Bytes.new()
+        p5.push_u32_le(6u32)
+        p5.push_u32_le(7u32)
+        p5.push_u32_le(9u32)
+        p5.push_u32_le(0u32)
+        ffm_ring_push_record(mut ring, 5u16, p5.view_of())
+
+        JniShim.xb_shim_ffm_write_ring(ring.view_of())
+        assert JniShim.xb_c_ffm_flush_ring(5u32, ring.len().to_u32()) == 5i32
+        assert JniShim.xb_c_ffm_bench_stats(1u32) == 5u64
+
+        // Empty flush
+        assert JniShim.xb_c_ffm_flush_ring(0u32, 0u32) == 0i32
+
+        // Oversized total_bytes rejected
+        assert JniShim.xb_c_ffm_flush_ring(1u32, 524289u32) == -1i32
+
+        // Truncated total_bytes rejected without executing any record
+        assert JniShim.xb_c_ffm_flush_ring(5u32, ring.len().to_u32() - 4u32) == -1i32
+        assert JniShim.xb_c_ffm_bench_stats(0u32) == 0u64
+
+        // Wrong record_count rejected without executing
+        assert JniShim.xb_c_ffm_flush_ring(4u32, ring.len().to_u32()) == -1i32
+        assert JniShim.xb_c_ffm_bench_stats(0u32) == 0u64
+
+        // Unknown opcode rejected without executing
+        let bad = std.bytes.Bytes.new()
+        bad.push_u16_le(99u16)
+        bad.push_u16_le(0u16)
+        bad.push_u32_le(0u32)
+        JniShim.xb_shim_ffm_write_ring(bad.view_of())
+        assert JniShim.xb_c_ffm_flush_ring(1u32, bad.len().to_u32()) == -1i32
+        assert JniShim.xb_c_ffm_bench_stats(0u32) == 0u64
+
+        assert JniShim.xb_c_ffm_bench_set_loopback(0i32) == 0i32
+    }
+}
+
+test "ffm_call_json_overflow_roundtrip" {
+    provide { JniShim } {
+        let prev_ctx = JniShim.pb_host_scope_ctx()
+        let prev_call = JniShim.pb_host_scope_call()
+        JniShim.xb_shim_ffm_install_capture_host(270000u32)
+
+        let req = std.bytes.of_str("{\"op\":\"big\"}")
+        JniShim.xb_shim_ffm_write_req(req.view_of())
+        assert JniShim.xb_c_ffm_call_json(req.len().to_u32()) == -2i32
+        let ov_len = JniShim.xb_c_ffm_overflow_len()
+        assert ov_len == 270000u64
+        let out = std.bytes.Bytes.zeroed(ov_len)
+        let copied = JniShim.xb_shim_ffm_copy_overflow(mut out.slice_mut(0, ov_len))
+        assert copied == 270000u64
+        assert out.byte(0u64) == 65u8
+        assert out.byte(269999u64) == 65u8
+
+        JniShim.pb_host_scope_set(prev_ctx, prev_call)
+    }
+}
+
+test "ffm_viabridge_active_path_translation" {
+    provide { std.sys.Host } {
+        provide { JniShim } {
+            let tmp = std.r#test.TempDir.with_prefix("pb-ffm-via")?
+            defer std.r#test.TempDir.close_quiet(move tmp)
+            let root = std.r#test.TempDir.path(tmp)
+            let mappings_path = std.r#test.TempDir.join(tmp, "mappings.bin.zlib")?
+            let archive = tb_build_synthetic_mappings()
+            std.sys.Fs.write(mappings_path, archive)?
+            let maps_opt: Option<str> = .Some(mappings_path.clone())
+
+            let .Ok(vb) = ViaBridge.init(777, 778, maps_opt, root, root) else { assert false; return }
+            let via_box = std.hot.box_new<ViaBridge>(move vb)
+            let prev_via = JniShim.xb_jni_get_via_box()
+            let prev_ctx = JniShim.pb_host_scope_ctx()
+            let prev_call = JniShim.pb_host_scope_call()
+
+            JniShim.xb_jni_set_via_box(via_box)
+            JniShim.xb_shim_ffm_install_capture_host(0u32)
+
+            let world = std.bytes.of_str("world")
+            // get_block: capture host returns host state 50 -> ViaBridge maps to paper state 5
+            assert JniShim.xb_shim_ffm_get_block(world.view_of(), 1i32, 2i32, 3i32, 0u32) == 5i32
+
+            // set_block: paper state 5 -> ViaBridge maps to host state 50
+            assert JniShim.xb_shim_ffm_set_block(world.view_of(), 1i32, 2i32, 3i32, 5i32, 3i32) == 1i32
+            assert JniShim.xb_shim_ffm_capture_last_op() == HOST_OP_SET_BLOCK_STATE_ID_BIN
+            let sb_req = ffm_capture_req_bytes()
+            // [u16 wlen=5][world 5B][x 4B][y 4B][z 4B][state 4B][flags 1B] -> state at offset 19
+            assert sb_req.len() == 24u64
+            let host_state = ffm_read_i32_le(sb_req.slice(19, 23))
+            assert host_state == 50i32
+
+            // send_packet: paper packet 42 -> ViaBridge maps to host packet 43
+            let body = std.bytes.of_str("hi")
+            assert JniShim.xb_shim_ffm_send_packet(7i32, 42i32, body.view_of()) == 1i32
+            assert JniShim.xb_shim_ffm_capture_last_op() == HOST_OP_SEND_RAW_PACKET_BIN
+            let sp_req = ffm_capture_req_bytes()
+            assert sp_req.len() == 10u64
+            assert ffm_read_i32_le(sp_req.slice(4, 8)) == 43i32
+
+            // call_json: paper item AQUAAA== (5) -> host AQYAAA== (6)
+            let req = std.bytes.of_str("{\"op\":\"give_item\",\"stack_b64\":\"AQUAAA==\"}")
+            JniShim.xb_shim_ffm_write_req(req.view_of())
+            assert JniShim.xb_c_ffm_call_json(req.len().to_u32()) > 0i32
+            let j_req = ffm_capture_req_bytes()
+            let j_req_str = std.text.from_utf8_lossy(j_req.view_of())
+            assert j_req_str.contains("AQYAAA==")
+
+            // entity_query(GET_CURSOR_STACK): host AQYAAA== (6) -> paper AQUAAA== (5)
+            let empty: Vec<u8> = []
+            let cs_n = JniShim.xb_shim_ffm_entity_query(4u32, 7i32, 0i32, empty.view_of())
+            assert cs_n == 8i32
+            assert std.text.from_utf8_lossy(ffm_read_resp_bytes(8u64).view_of()) == "AQUAAA=="
+
+            JniShim.xb_jni_set_via_box(prev_via)
+            JniShim.pb_host_scope_set(prev_ctx, prev_call)
+            let _ = std.hot.try_box_drop<ViaBridge>(via_box)
+        }
+    }
+}

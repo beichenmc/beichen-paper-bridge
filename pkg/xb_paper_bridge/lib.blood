@@ -1,0 +1,675 @@
+/// GPLv3 headless-Paper JVM bridge addon entrypoint and `AddonVtable` callbacks.
+///
+/// Exports `beichen_native_addon_init` conforming to BeichenMC's MIT native
+/// plugin C ABI v1 (SysV AMD64: `HostHandle { ctx, call }` as two leading
+/// `u64`s, then `config_ptr`, `config_len`, `out_vtable`), owns the per-addon
+/// `BridgeAddon` hot box, and routes host lifecycle callbacks into the embedded
+/// JVM and the active `ViaBridge` box.
+///
+/// Mirrors the removed Rust `lib.rs`: idle skip when `paper-plugins/` has no
+/// `.jar` files, zero-overhead bypass when host and Paper protocols match, and
+/// the one-shot-per-process guard (HotSpot cannot be recreated after shutdown).
+namespace xb_paper_bridge
+
+// ---------------------------------------------------------------------------
+// Addon state
+// ---------------------------------------------------------------------------
+
+pub struct BridgeAddon {
+    pub init_cfg: AddonInitConfig,
+    pub bridge_cfg: BridgeConfig,
+    pub jvm: Option<EmbeddedJvm>,
+    pub via_box: u64,
+    pub jvm_consumed: bool,
+}
+
+// ---------------------------------------------------------------------------
+// Pure protocol guard (unit-testable)
+// ---------------------------------------------------------------------------
+
+pub fn validate_protocol_compatibility(
+    init_cfg: AddonInitConfig,
+    config: BridgeConfig,
+) -> Result<Option<str>, str> {
+    if init_cfg.protocol_version == config.expected_protocol_version {
+        return .Ok(.None)
+    }
+    let detail = "protocol mismatch: paper-bridge expects Paper ${config.paper_version} (protocol ${config.expected_protocol_version}), but BeichenMC host reports Minecraft ${init_cfg.minecraft_version} (protocol ${init_cfg.protocol_version})"
+    if config.allow_protocol_mismatch {
+        .Ok(.Some("${detail}; continuing ONLY because allow_protocol_mismatch = true (raw packets, ItemStack bytes, and BlockState IDs may diverge)"))
+    } else {
+        .Err("${detail}; refusing to boot to prevent raw packet, ItemStack, and BlockState ID corruption (set allow_protocol_mismatch = true in paper-bridge.toml only while porting)")
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Via box helpers
+// ---------------------------------------------------------------------------
+
+priv fn pb_clear_via_box(mut addon: BridgeAddon) needs { JniShim } {
+    let box_id = addon.via_box
+    addon.via_box = 0u64
+    set_active_via_box(0u64)
+    if box_id != 0u64 {
+        let _ = std.hot.try_box_drop<ViaBridge>(box_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Lifecycle helpers
+// ---------------------------------------------------------------------------
+
+priv fn pb_enable_addon(
+    mut addon: BridgeAddon,
+    host_ctx: u64,
+    host_call: u64,
+) -> i32 needs { std.sys.Fs, std.sys.Env, std.sys.Process, JniShim } {
+    if addon.jvm.is_some() || addon.jvm_consumed {
+        host_log(
+            host_ctx,
+            host_call,
+            "error",
+            "paper-bridge is one-shot per process; restart XBeichen to re-enable the embedded JVM",
+        )
+        return STATUS_ERR
+    }
+    let server_root = addon.init_cfg.server_root.clone()
+    let native_dir = addon.init_cfg.native_dir.clone()
+    let plugins_dir = resolve_bridge_path(server_root, addon.bridge_cfg.plugins_dir)
+    let _dir_ok: bool = try {
+        std.sys.Fs.make_dir_all(plugins_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    if !addon.bridge_cfg.start_when_empty && !has_jar_plugins(plugins_dir) {
+        host_log(
+            host_ctx,
+            host_call,
+            "info",
+            "no .jar plugins in ${plugins_dir}; skipping Paper/JVM startup (zero overhead; add .jar plugins and restart, or set start_when_empty = true in paper-bridge.toml)",
+        )
+        return STATUS_OK
+    }
+
+    if addon.init_cfg.protocol_version == addon.bridge_cfg.expected_protocol_version {
+        addon.bridge_cfg.via_translated = false
+        pb_clear_via_box(mut addon)
+    } else {
+        let explicit_maps: Option<str> = if addon.bridge_cfg.via_mappings_path is .Some(p) {
+            .Some(resolve_bridge_path(server_root, p))
+        } else {
+            .None
+        }
+        let via_init = ViaBridge.init(
+            addon.bridge_cfg.expected_protocol_version,
+            addon.init_cfg.protocol_version,
+            explicit_maps,
+            server_root,
+            native_dir,
+        )
+        match via_init {
+            .Ok(vb) => {
+                let vb_box = std.hot.box_new<ViaBridge>(move vb)
+                addon.via_box = vb_box
+                set_active_via_box(vb_box)
+                addon.bridge_cfg.via_translated = true
+                host_log(
+                    host_ctx,
+                    host_call,
+                    "info",
+                    "cross-protocol translation active via beichen-via: Paper ${addon.bridge_cfg.paper_version} (protocol ${addon.bridge_cfg.expected_protocol_version}) <-> BeichenMC ${addon.init_cfg.minecraft_version} (protocol ${addon.init_cfg.protocol_version})",
+                )
+            },
+            .Err(via_err) => {
+                addon.bridge_cfg.via_translated = false
+                pb_clear_via_box(mut addon)
+                match validate_protocol_compatibility(addon.init_cfg, addon.bridge_cfg) {
+                    .Ok(.Some(warn)) => {
+                        host_log(
+                            host_ctx,
+                            host_call,
+                            "warn",
+                            "${warn} (beichen-via unavailable: ${via_err})",
+                        )
+                    },
+                    .Ok(.None) => {},
+                    .Err(err) => {
+                        host_log(
+                            host_ctx,
+                            host_call,
+                            "error",
+                            "${err} (beichen-via translation unavailable: ${via_err})",
+                        )
+                        return STATUS_ERR
+                    },
+                }
+            },
+        }
+    }
+
+    host_log(
+        host_ctx,
+        host_call,
+        "info",
+        "preparing Paper ${addon.bridge_cfg.paper_version} build ${addon.bridge_cfg.paper_build} (plugins_dir=${plugins_dir})",
+    )
+
+    let patched_res = ensure_patched_paper(
+        addon.bridge_cfg,
+        server_root,
+        addon.init_cfg.eula_accepted,
+    )
+    let patched = match patched_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            host_log(host_ctx, host_call, "error", "Paperclip preparation failed: ${e}")
+            pb_clear_via_box(mut addon)
+            return STATUS_ERR
+        },
+    }
+
+    let libjvm_res = discover_libjvm(addon.bridge_cfg)
+    let libjvm_path = match libjvm_res {
+        .Ok(p) => p,
+        .Err(e) => {
+            host_log(host_ctx, host_call, "error", "libjvm discovery failed: ${e}")
+            pb_clear_via_box(mut addon)
+            return STATUS_ERR
+        },
+    }
+    host_log(
+        host_ctx,
+        host_call,
+        "info",
+        "starting embedded JVM from ${libjvm_path}",
+    )
+
+    let jvm_res = EmbeddedJvm.start(addon.bridge_cfg, libjvm_path, native_dir, patched)
+    let jvm = match jvm_res {
+        .Ok(j) => j,
+        .Err(e) => {
+            host_log(
+                host_ctx,
+                host_call,
+                "error",
+                "embedded JVM startup failed: ${e}",
+            )
+            pb_clear_via_box(mut addon)
+            return STATUS_ERR
+        },
+    }
+
+    let prev = host_scope_enter(host_ctx, host_call)
+    let init_json = encode_init_config(addon.init_cfg)
+    let cfg_json = encode_bridge_config_json(addon.bridge_cfg)
+    let init_res = jvm.initialize(JvmInitArgs {
+        init_json: init_json,
+        config_json: cfg_json,
+        cache_dir: patched.cache_dir,
+        plugins_dir: plugins_dir,
+    })
+    host_scope_leave(prev)
+
+    match init_res {
+        .Ok(_) => {
+            addon.jvm = .Some(move jvm)
+            addon.jvm_consumed = true
+            host_log(host_ctx, host_call, "info", "headless Paper JVM bridge enabled")
+            STATUS_OK
+        },
+        .Err(e) => {
+            host_log(
+                host_ctx,
+                host_call,
+                "error",
+                "headless Paper bootstrap failed: ${e}",
+            )
+            jvm.shutdown()
+            addon.jvm_consumed = true
+            pb_clear_via_box(mut addon)
+            STATUS_ERR
+        },
+    }
+}
+
+priv fn pb_disable_addon(
+    mut addon: BridgeAddon,
+    host_ctx: u64,
+    host_call: u64,
+) needs { JniShim } {
+    let no_jvm: Option<EmbeddedJvm> = .None
+    let old_jvm = std.mem.replace(mut addon.jvm, move no_jvm)
+    if old_jvm is .Some(j) {
+        let prev = host_scope_enter(host_ctx, host_call)
+        host_log(
+            host_ctx,
+            host_call,
+            "info",
+            "shutting down headless Paper JVM bridge...",
+        )
+        j.shutdown()
+        host_scope_leave(prev)
+    }
+    addon.jvm_consumed = true
+    pb_clear_via_box(mut addon)
+}
+
+priv fn pb_tick_addon(
+    mut addon: BridgeAddon,
+    host_ctx: u64,
+    host_call: u64,
+    tick: u64,
+) needs { JniShim } {
+    if addon.jvm is .Some(j) {
+        let prev = host_scope_enter(host_ctx, host_call)
+        match j.on_tick(tick) {
+            .Ok(_) => {},
+            .Err(e) => {
+                host_log(host_ctx, host_call, "warn", "tick ${tick} error: ${e}")
+            },
+        }
+        host_scope_leave(prev)
+    }
+}
+
+priv fn pb_event_addon(
+    mut addon: BridgeAddon,
+    host_ctx: u64,
+    host_call: u64,
+    kind: u32,
+    payload_ptr: std.ffi.Ptr<u8>,
+    payload_len: std.ffi.CSize,
+    resp_cb: u64,
+    resp_ctx: u64,
+) -> i32 needs { JniShim, std.Unsafe } {
+    if addon.jvm is .None {
+        return STATUS_OK
+    }
+    let payload = read_ptr_bytes(payload_ptr, payload_len)
+    let via_box = addon.via_box
+    let payload_for_jvm: Vec<u8> = if via_box != 0u64 {
+        let tr = std.hot.try_with_box_mut<ViaBridge, Vec<u8>>(via_box) { mut v =>
+            v.translate_event_in_json(payload.view_of())
+        }
+        match tr {
+            .Some(out) => move out,
+            .None => move payload,
+        }
+    } else {
+        move payload
+    }
+    if addon.jvm is .Some(j) {
+        let prev = host_scope_enter(host_ctx, host_call)
+        let res = j.on_event(kind, payload_for_jvm.view_of())
+        host_scope_leave(prev)
+        match res {
+            .Ok(opt_bytes) => match opt_bytes {
+                .Some(bytes) => {
+                    let out_bytes: Vec<u8> = if via_box != 0u64 {
+                        let tr = std.hot.try_with_box_mut<ViaBridge, Vec<u8>>(via_box) { mut v =>
+                            v.translate_outcome_out_json(bytes.view_of())
+                        }
+                        match tr {
+                            .Some(out) => move out,
+                            .None => move bytes,
+                        }
+                    } else {
+                        move bytes
+                    }
+                    emit_vtable_bytes(resp_cb, resp_ctx, out_bytes.view_of())
+                    STATUS_OK
+                },
+                .None => STATUS_OK,
+            },
+            .Err(e) => {
+                host_log(
+                    host_ctx,
+                    host_call,
+                    "warn",
+                    "on_event(${kind}) failed: ${e}",
+                )
+                STATUS_OK
+            },
+        }
+    } else {
+        STATUS_OK
+    }
+}
+
+priv fn pb_command_addon(
+    mut addon: BridgeAddon,
+    host_ctx: u64,
+    host_call: u64,
+    req_ptr: std.ffi.Ptr<u8>,
+    req_len: std.ffi.CSize,
+    resp_cb: u64,
+    resp_ctx: u64,
+) -> i32 needs { JniShim, std.Unsafe } {
+    if addon.jvm is .Some(j) {
+        let req = read_ptr_bytes(req_ptr, req_len)
+        let prev = host_scope_enter(host_ctx, host_call)
+        let res = j.on_command(req.view_of())
+        host_scope_leave(prev)
+        match res {
+            .Ok(opt_bytes) => match opt_bytes {
+                .Some(bytes) => {
+                    emit_vtable_bytes(resp_cb, resp_ctx, bytes.view_of())
+                    STATUS_OK
+                },
+                .None => STATUS_OK,
+            },
+            .Err(e) => {
+                host_log(host_ctx, host_call, "warn", "on_command failed: ${e}")
+                STATUS_OK
+            },
+        }
+    } else {
+        STATUS_OK
+    }
+}
+
+priv fn pb_tab_addon(
+    mut addon: BridgeAddon,
+    host_ctx: u64,
+    host_call: u64,
+    req_ptr: std.ffi.Ptr<u8>,
+    req_len: std.ffi.CSize,
+    resp_cb: u64,
+    resp_ctx: u64,
+) -> i32 needs { JniShim, std.Unsafe } {
+    if addon.jvm is .Some(j) {
+        let req = read_ptr_bytes(req_ptr, req_len)
+        let prev = host_scope_enter(host_ctx, host_call)
+        let res = j.on_tab_complete(req.view_of())
+        host_scope_leave(prev)
+        match res {
+            .Ok(opt_bytes) => match opt_bytes {
+                .Some(bytes) => {
+                    emit_vtable_bytes(resp_cb, resp_ctx, bytes.view_of())
+                    STATUS_OK
+                },
+                .None => STATUS_OK,
+            },
+            .Err(_) => STATUS_OK,
+        }
+    } else {
+        STATUS_OK
+    }
+}
+
+priv fn pb_destroy_addon(addon: BridgeAddon) needs { JniShim } {
+    if addon.jvm is .Some(j) {
+        j.shutdown()
+    }
+    let box_id = addon.via_box
+    set_active_via_box(0u64)
+    if box_id != 0u64 {
+        let _ = std.hot.try_box_drop<ViaBridge>(box_id)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// C-ABI addon entrypoint (beichen-native-abi v1)
+// ---------------------------------------------------------------------------
+
+@export("beichen_native_addon_init")
+pub fn beichen_native_addon_init(
+    host_ctx: u64,
+    host_call: u64,
+    config_ptr: std.ffi.Ptr<u8>,
+    config_len: std.ffi.CSize,
+    out_vtable: std.ffi.MutPtr<u8>,
+) -> i32 {
+    if out_vtable.is_null() {
+        return STATUS_ERR
+    }
+    provide { JniShim } {
+        provide { std.Unsafe } {
+            let cfg_bytes = read_ptr_bytes(config_ptr, config_len)
+            let decoded = decode_init_config(cfg_bytes.view_of())
+            let init_cfg = match decoded {
+                .Ok(c) => c,
+                .Err(e) => {
+                    host_log(
+                        host_ctx,
+                        host_call,
+                        "error",
+                        "invalid AddonInitConfig JSON: ${e}",
+                    )
+                    return STATUS_ERR
+                },
+            }
+            let bridge_cfg = provide { std.sys.Host } {
+                load_bridge_config_or_default(init_cfg.server_root, init_cfg.native_dir)
+            }
+            let addon = BridgeAddon {
+                init_cfg: init_cfg,
+                bridge_cfg: bridge_cfg,
+                jvm: .None,
+                via_box: 0u64,
+                jvm_consumed: false,
+            }
+            let addon_ctx = std.hot.box_new<BridgeAddon>(move addon)
+            fill_addon_vtable(out_vtable.raw(), addon_ctx)
+            STATUS_OK
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AddonVtable callbacks (called by c_shim/jni_shim.c)
+// ---------------------------------------------------------------------------
+
+@c_fn("pb_vtable_on_enable")
+pub fn pb_vtable_on_enable(addon_ctx: u64, host_ctx: u64, host_call: u64) -> i32 {
+    if addon_ctx == 0u64 {
+        return STATUS_ERR
+    }
+    provide { JniShim } {
+        let rc_opt = provide { std.sys.Host } {
+            std.hot.try_with_box_mut<BridgeAddon, i32>(addon_ctx) { mut addon =>
+                pb_enable_addon(mut addon, host_ctx, host_call)
+            }
+        }
+        match rc_opt {
+            .Some(rc) => rc,
+            .None => STATUS_ERR,
+        }
+    }
+}
+
+@c_fn("pb_vtable_on_disable")
+pub fn pb_vtable_on_disable(addon_ctx: u64, host_ctx: u64, host_call: u64) {
+    if addon_ctx == 0u64 {
+        return
+    }
+    provide { JniShim } {
+        let _ = std.hot.try_with_box_mut<BridgeAddon, ()>(addon_ctx) { mut addon =>
+            pb_disable_addon(mut addon, host_ctx, host_call)
+        }
+    }
+}
+
+@c_fn("pb_vtable_on_tick")
+pub fn pb_vtable_on_tick(addon_ctx: u64, host_ctx: u64, host_call: u64, tick: u64) {
+    if addon_ctx == 0u64 {
+        return
+    }
+    provide { JniShim } {
+        let _ = std.hot.try_with_box_mut<BridgeAddon, ()>(addon_ctx) { mut addon =>
+            pb_tick_addon(mut addon, host_ctx, host_call, tick)
+        }
+    }
+}
+
+@c_fn("pb_vtable_on_event")
+pub fn pb_vtable_on_event(
+    addon_ctx: u64,
+    host_ctx: u64,
+    host_call: u64,
+    kind: u32,
+    payload_ptr: std.ffi.Ptr<u8>,
+    payload_len: std.ffi.CSize,
+    resp_cb: u64,
+    resp_ctx: u64,
+) -> i32 {
+    if addon_ctx == 0u64 {
+        return STATUS_ERR
+    }
+    provide { JniShim } {
+        provide { std.Unsafe } {
+            let rc_opt = std.hot.try_with_box_mut<BridgeAddon, i32>(addon_ctx) { mut addon =>
+                pb_event_addon(
+                    mut addon,
+                    host_ctx,
+                    host_call,
+                    kind,
+                    payload_ptr,
+                    payload_len,
+                    resp_cb,
+                    resp_ctx,
+                )
+            }
+            match rc_opt {
+                .Some(rc) => rc,
+                .None => STATUS_ERR,
+            }
+        }
+    }
+}
+
+@c_fn("pb_vtable_on_command")
+pub fn pb_vtable_on_command(
+    addon_ctx: u64,
+    host_ctx: u64,
+    host_call: u64,
+    req_ptr: std.ffi.Ptr<u8>,
+    req_len: std.ffi.CSize,
+    resp_cb: u64,
+    resp_ctx: u64,
+) -> i32 {
+    if addon_ctx == 0u64 {
+        return STATUS_ERR
+    }
+    provide { JniShim } {
+        provide { std.Unsafe } {
+            let rc_opt = std.hot.try_with_box_mut<BridgeAddon, i32>(addon_ctx) { mut addon =>
+                pb_command_addon(
+                    mut addon,
+                    host_ctx,
+                    host_call,
+                    req_ptr,
+                    req_len,
+                    resp_cb,
+                    resp_ctx,
+                )
+            }
+            match rc_opt {
+                .Some(rc) => rc,
+                .None => STATUS_ERR,
+            }
+        }
+    }
+}
+
+@c_fn("pb_vtable_on_tab_complete")
+pub fn pb_vtable_on_tab_complete(
+    addon_ctx: u64,
+    host_ctx: u64,
+    host_call: u64,
+    req_ptr: std.ffi.Ptr<u8>,
+    req_len: std.ffi.CSize,
+    resp_cb: u64,
+    resp_ctx: u64,
+) -> i32 {
+    if addon_ctx == 0u64 {
+        return STATUS_ERR
+    }
+    provide { JniShim } {
+        provide { std.Unsafe } {
+            let rc_opt = std.hot.try_with_box_mut<BridgeAddon, i32>(addon_ctx) { mut addon =>
+                pb_tab_addon(
+                    mut addon,
+                    host_ctx,
+                    host_call,
+                    req_ptr,
+                    req_len,
+                    resp_cb,
+                    resp_ctx,
+                )
+            }
+            match rc_opt {
+                .Some(rc) => rc,
+                .None => STATUS_ERR,
+            }
+        }
+    }
+}
+
+@c_fn("pb_vtable_listened_events")
+pub fn pb_vtable_listened_events(addon_ctx: u64) -> u64 {
+    if addon_ctx == 0u64 {
+        return 0u64
+    }
+    provide { JniShim } {
+        let mask_opt = std.hot.try_with_box<BridgeAddon, u64>(addon_ctx) { addon =>
+            if addon.jvm is .Some(j) {
+                j.listened_events_mask()
+            } else {
+                0u64
+            }
+        }
+        match mask_opt {
+            .Some(mask) => mask,
+            .None => 0u64,
+        }
+    }
+}
+
+@c_fn("pb_vtable_owns_command")
+pub fn pb_vtable_owns_command(
+    addon_ctx: u64,
+    label_ptr: std.ffi.Ptr<u8>,
+    label_len: std.ffi.CSize,
+) -> u8 {
+    if addon_ctx == 0u64 || label_ptr.is_null() || label_len.to_u64() == 0u64 {
+        return 0u8
+    }
+    provide { JniShim } {
+        provide { std.Unsafe } {
+            let raw = read_ptr_bytes(label_ptr, label_len)
+            if raw.is_empty() {
+                return 0u8
+            }
+            let label = std.text.from_utf8_lossy(raw.view_of())
+            let owned_opt = std.hot.try_with_box<BridgeAddon, bool>(addon_ctx) { addon =>
+                if addon.jvm is .Some(j) {
+                    j.owns_command(label)
+                } else {
+                    false
+                }
+            }
+            match owned_opt {
+                .Some(owned) => {
+                    if owned { 1u8 } else { 0u8 }
+                },
+                .None => 0u8,
+            }
+        }
+    }
+}
+
+@c_fn("pb_vtable_destroy")
+pub fn pb_vtable_destroy(addon_ctx: u64) {
+    if addon_ctx == 0u64 {
+        return
+    }
+    provide { JniShim } {
+        let taken = std.hot.try_box_into_inner<BridgeAddon>(addon_ctx)
+        if taken is .Some(addon) {
+            pb_destroy_addon(addon)
+        }
+    }
+}
